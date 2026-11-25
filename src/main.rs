@@ -1,12 +1,23 @@
-use std::collections::{HashMap, HashSet};
+mod background;
+mod database;
+mod effects;
+mod history;
+mod pixel;
+mod progress;
+mod widgets;
+
+use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
 use std::fs;
 use std::io::{self, Stdout};
-use std::path::PathBuf;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, SecondsFormat, Utc};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{
@@ -16,18 +27,51 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use wana_kana::ConvertJapanese;
 
+use background::{Download, Event as BackgroundEvent, Failure, Job, Saver};
+use database::Database;
+use progress::{Account, Assignment, ChangeKind, Progress, Rejection, SrsSystem};
+use widgets::{Dashboard, Forecast, Mistake};
+
 const API_BASE: &str = "https://api.wanikani.com/v2";
+
+/// The status line on screens that show a subject, borderless to leave the subject more room.
+const STATUS_HEIGHT: u16 = 1;
+const ANSWER_HEIGHT: u16 = 3;
+/// Fits the answer box. Feedback may cover part of the subject if it needs more.
+const QUIZ_PANELS_HEIGHT: u16 = ANSWER_HEIGHT;
+
+const NOTIFICATION_DURATION: Duration = Duration::from_secs(1);
+const NOTIFICATION_HEIGHT: u16 = 3;
+const BURNED_STAGE: u64 = 9;
+
+/// How long to wait before trying to reach WaniKani again.
+const RECONNECT_DELAY: Duration = Duration::from_secs(30);
+/// How often to download what changed elsewhere.
+const SYNC_INTERVAL: Duration = Duration::from_secs(30 * 60);
+
+const RETRIES: u32 = 3;
+const RETRY_DELAY: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 1000 });
+
+/// How often to redraw while something moves, and how long to wait for input otherwise.
+const ANIMATION_FRAME: Duration = Duration::from_millis(33);
+const IDLE_FRAME: Duration = Duration::from_millis(250);
+
+// From the 256-color palette, as not all terminals support RGB colors.
+const SUBJECT_INK: Color = Color::Indexed(231); // #ffffff
+const RADICAL_COLOR: Color = Color::Indexed(25); // #005faf
+const KANJI_COLOR: Color = Color::Indexed(161); // #d7005f
+const VOCABULARY_COLOR: Color = Color::Indexed(91); // #8700af
 
 type AppResult<T> = Result<T, Box<dyn Error>>;
 
 fn main() -> AppResult<()> {
     let terminal = init_terminal()?;
-    let result = TuiApp::new().run(terminal);
+    let result = TuiApp::new(load_stored_token(), Storage::for_user()).run(terminal);
     restore_terminal()?;
     result
 }
@@ -79,18 +123,131 @@ enum FeedbackAction {
 
 #[derive(Debug, Clone)]
 struct Feedback {
+    shown_at: Instant,
+    /// The streak before this answer, restored if the user overrides a wrong grade.
+    previous_streak: usize,
     correct: bool,
     typo_accepted: bool,
     typed: String,
     expected: Vec<String>,
     action: FeedbackAction,
     question: Question,
+    /// Whether the result has been queued for saving.
+    is_saved: bool,
+}
+
+/// How far an item got before it was put off until later in the session.
+struct Postponed {
+    question: Question,
+    incorrect_meaning_answers: u32,
+    incorrect_reading_answers: u32,
+}
+
+/// A message shown for a moment on top of whatever screen is open.
+struct Notification {
+    shown_at: Instant,
+    title: &'static str,
+    message: String,
+    color: Color,
+}
+
+impl Notification {
+    fn is_visible(&self) -> bool {
+        self.shown_at.elapsed() < NOTIFICATION_DURATION
+    }
+}
+
+/// The SRS stages of an item before and after a review.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SrsChange {
+    from: u64,
+    to: u64,
+}
+
+impl SrsChange {
+    fn is_level_up(self) -> bool {
+        self.to > self.from
+    }
+
+    fn notification(self, subject: &str) -> Notification {
+        Notification {
+            shown_at: Instant::now(),
+            title: if self.to >= BURNED_STAGE {
+                "BURNED!"
+            } else {
+                "LEVEL UP!"
+            },
+            message: format!(
+                "{subject}  {} → {}",
+                srs_stage_name(self.from),
+                srs_stage_name(self.to)
+            ),
+            color: srs_stage_color(self.to),
+        }
+    }
+}
+
+fn srs_stage_name(stage: u64) -> &'static str {
+    match stage {
+        0 => "Lesson",
+        1 => "Apprentice I",
+        2 => "Apprentice II",
+        3 => "Apprentice III",
+        4 => "Apprentice IV",
+        5 => "Guru I",
+        6 => "Guru II",
+        7 => "Master",
+        8 => "Enlightened",
+        _ => "Burned",
+    }
+}
+
+fn srs_stage_color(stage: u64) -> Color {
+    match stage {
+        0..=4 => Color::Indexed(162), // #d70087
+        5 | 6 => Color::Indexed(91),  // #8700af
+        7 => Color::Indexed(26),      // #005fd7
+        8 => Color::Indexed(31),      // #0087af
+        _ => Color::Indexed(130),     // #af5f00
+    }
+}
+
+/// Where things are kept. Nothing is stored without paths.
+#[derive(Default)]
+struct Storage {
+    progress: Option<PathBuf>,
+    subjects: Option<PathBuf>,
+}
+
+impl Storage {
+    fn for_user() -> Self {
+        Self {
+            progress: storage_path("progress.json").ok(),
+            subjects: storage_path("subjects.json").ok(),
+        }
+    }
 }
 
 struct TuiApp {
     client: Option<WaniKaniClient>,
-    username: String,
-    summary: Option<SummaryResponse>,
+    /// Counts logins, to tell apart what they downloaded.
+    session: u64,
+    /// The token that the stored progress was made with.
+    stored_token: Option<String>,
+    /// Whether WaniKani confirmed whose token it is. Nothing is sent before that.
+    is_verified: bool,
+    is_token_rejected: bool,
+    is_offline: bool,
+    /// When to try again after a problem.
+    retry_at: Option<Instant>,
+    synced_at: Option<Instant>,
+    /// Whether something was sent that may have had further effects.
+    is_outdated: bool,
+    progress: Progress,
+    saver: Option<Saver>,
+    database_path: Option<PathBuf>,
+    /// The change that is being sent.
+    sending: Option<u64>,
     screen: Screen,
     token_input: String,
     limit_input: String,
@@ -98,56 +255,116 @@ struct TuiApp {
     error: Option<String>,
     status: Option<String>,
     subjects: Vec<ApiResource<SubjectData>>,
-    assignments_by_subject: HashMap<u64, u64>,
     subject_index: usize,
     lesson_study_index: usize,
     question: Question,
     feedback: Option<Feedback>,
     incorrect_meaning_answers: u32,
     incorrect_reading_answers: u32,
+    /// Items to ask again later, by subject.
+    postponed: HashMap<u64, Postponed>,
     correct_answers: usize,
     total_answers: usize,
+    streak: usize,
+    best_streak: usize,
+    level_ups: usize,
+    notification: Option<Notification>,
+    database: Arc<Database>,
+    is_syncing: bool,
+    jobs: Sender<Job>,
+    events: Receiver<BackgroundEvent>,
+    event_sender: Sender<BackgroundEvent>,
     should_quit: bool,
+    /// Quit without waiting for changes to be sent.
+    force_quit: bool,
 }
 
 impl TuiApp {
-    fn new() -> Self {
-        let stored_token = load_stored_token();
+    fn new(stored_token: Option<String>, storage: Storage) -> Self {
+        let (event_sender, events) = mpsc::channel();
+        let mut error = None;
+        let mut saver = None;
+        let mut progress = Progress::default();
+        match storage.progress.as_deref().map(Progress::load) {
+            Some(Ok((loaded, warning))) => {
+                progress = loaded;
+                error = warning;
+                saver = storage
+                    .progress
+                    .map(|path| Saver::new(path, event_sender.clone()));
+            }
+            // Not saved later either, as that would replace what could not be read.
+            Some(Err(err)) => error = Some(format!("Could not read the stored progress: {err}")),
+            None => {}
+        }
         let status = stored_token
             .as_ref()
             .map(|_| "Press Enter to sign in with the saved token.".to_string());
         Self {
             client: None,
-            username: String::new(),
-            summary: None,
+            session: 0,
+            stored_token: stored_token.clone(),
+            is_verified: false,
+            is_token_rejected: false,
+            is_offline: false,
+            retry_at: None,
+            synced_at: None,
+            is_outdated: false,
+            progress,
+            saver,
+            database_path: storage.subjects,
+            sending: None,
             screen: Screen::Login,
             token_input: stored_token.unwrap_or_default(),
             limit_input: String::new(),
             answer_input: String::new(),
-            error: None,
+            error,
             status,
             subjects: Vec::new(),
-            assignments_by_subject: HashMap::new(),
             subject_index: 0,
             lesson_study_index: 0,
             question: Question::Meaning,
             feedback: None,
             incorrect_meaning_answers: 0,
             incorrect_reading_answers: 0,
+            postponed: HashMap::new(),
             correct_answers: 0,
             total_answers: 0,
+            streak: 0,
+            best_streak: 0,
+            level_ups: 0,
+            notification: None,
+            database: Arc::default(),
+            is_syncing: false,
+            jobs: background::spawn_worker(event_sender.clone()),
+            events,
+            event_sender,
             should_quit: false,
+            force_quit: false,
         }
     }
 
     fn run(mut self, mut terminal: Terminal<CrosstermBackend<Stdout>>) -> AppResult<()> {
         loop {
+            while let Ok(event) = self.events.try_recv() {
+                self.handle_background_event(event);
+            }
+            self.work();
             terminal.draw(|frame| self.render(frame))?;
-            if self.should_quit {
+            if self.force_quit || (self.should_quit && !self.is_sending()) {
+                if let Some(saver) = self.saver {
+                    saver.finish();
+                }
                 return Ok(());
             }
 
-            if event::poll(Duration::from_millis(250))? {
+            let is_waiting = self.is_sending() || self.is_syncing;
+            let frame = if self.is_animating() || is_waiting {
+                ANIMATION_FRAME
+            } else {
+                IDLE_FRAME
+            };
+            if event::poll(frame)? {
                 match event::read()? {
                     Event::Key(key) if key.kind == KeyEventKind::Press => self.handle_key(key),
                     Event::Paste(text) => self.handle_paste(text),
@@ -155,6 +372,25 @@ impl TuiApp {
                 }
             }
         }
+    }
+
+    fn is_animating(&self) -> bool {
+        let is_celebrating = self
+            .celebration_elapsed()
+            .is_some_and(|elapsed| elapsed < effects::FLASH);
+        is_celebrating || self.visible_notification().is_some()
+    }
+
+    /// Time since the correct answer that is being shown, if any.
+    fn celebration_elapsed(&self) -> Option<Duration> {
+        let feedback = self.feedback.as_ref()?;
+        feedback.correct.then(|| feedback.shown_at.elapsed())
+    }
+
+    fn visible_notification(&self) -> Option<&Notification> {
+        self.notification
+            .as_ref()
+            .filter(|notification| notification.is_visible())
     }
 
     fn render(&self, frame: &mut Frame) {
@@ -167,11 +403,273 @@ impl TuiApp {
             Screen::ReviewQuiz => self.render_quiz(frame, SessionMode::Reviews),
             Screen::Done(mode) => self.render_done(frame, mode),
         }
+        if self.should_quit && self.is_sending() {
+            let saving = Notification {
+                shown_at: Instant::now(),
+                title: "SENDING",
+                message: format!("{} left. Ctrl+C sends them next time.", self.unsent()),
+                color: Color::Indexed(130),
+            };
+            render_notification(frame, &saving);
+        } else if let Some(notification) = self.visible_notification() {
+            render_notification(frame, notification);
+        }
+    }
+
+    fn handle_background_event(&mut self, event: BackgroundEvent) {
+        match event {
+            BackgroundEvent::JobFinished { change_id, result } => {
+                self.sending = None;
+                self.finish_change(change_id, result);
+            }
+            BackgroundEvent::Database(database) => self.database = database,
+            BackgroundEvent::Progress { session, download } => {
+                if session == self.session {
+                    self.handle_download(*download);
+                }
+            }
+            BackgroundEvent::SyncFinished { session, result } => {
+                if session == self.session {
+                    self.is_syncing = false;
+                    match result {
+                        Ok(()) => self.synced_at = Some(Instant::now()),
+                        Err(failure) => {
+                            self.is_outdated = true;
+                            self.handle_failure(failure);
+                        }
+                    }
+                }
+            }
+            BackgroundEvent::NotStored(message) => {
+                self.error = Some(format!("Could not store the progress: {message}"));
+                self.should_quit = false;
+            }
+        }
+    }
+
+    fn finish_change(&mut self, id: u64, result: Result<Option<Assignment>, Failure>) {
+        let Some(change) = self.progress.change(id) else {
+            return;
+        };
+        let what = match change.kind {
+            ChangeKind::Review { .. } => "review",
+            ChangeKind::StartLesson => "lesson",
+            ChangeKind::AddSynonym(_) => "synonym",
+        };
+        let what = format!("the {what} of {}", change.name);
+        match result {
+            Ok(assignment) => self.progress.finish(id, assignment),
+            Err(Failure::Rejected(message, assignment)) => {
+                match self
+                    .progress
+                    .reject(id, assignment.map(|assignment| *assignment))
+                {
+                    Rejection::Held => {}
+                    Rejection::AlreadyDone => {
+                        self.status = Some(format!("WaniKani already had {what}."));
+                    }
+                    Rejection::Lost => {
+                        self.error = Some(format!("WaniKani rejected {what}: {message}"));
+                        // Stay open so that the message can be read.
+                        self.should_quit = false;
+                    }
+                }
+            }
+            Err(failure) => {
+                self.handle_failure(failure);
+                return;
+            }
+        }
+        self.is_outdated = true;
+        self.save_progress();
+    }
+
+    fn handle_failure(&mut self, failure: Failure) {
+        match failure {
+            Failure::Connection => self.is_offline = true,
+            Failure::Unauthorized => {
+                self.is_token_rejected = true;
+                self.error = Some(
+                    "WaniKani rejected the token. Log out and sign in with a new one.".to_string(),
+                );
+            }
+            Failure::Temporary(message) | Failure::Rejected(message, _) => {
+                self.status = Some(message);
+            }
+        }
+        self.retry_at = Some(Instant::now() + RECONNECT_DELAY);
+    }
+
+    fn handle_download(&mut self, download: Download) {
+        self.is_offline = false;
+        self.is_verified = true;
+        let is_same = self.account_id() == Some(&download.account.id);
+        if !is_same {
+            // What was downloaded continues someone else's progress, so start over.
+            self.switch_account(download.account);
+            self.session += 1;
+            self.is_syncing = false;
+            self.screen = Screen::Menu;
+            return;
+        }
+        self.progress.account = Some(download.account);
+        self.progress.set_systems(download.systems);
+        self.progress
+            .merge(download.assignments, download.updated_at);
+        self.save_progress();
+    }
+
+    fn account_id(&self) -> Option<&String> {
+        Some(&self.progress.account.as_ref()?.id)
+    }
+
+    /// Uses another account's progress, and keeps that of the current one in a separate file.
+    fn switch_account(&mut self, account: Account) {
+        if self.account_id() == Some(&account.id) {
+            self.progress.account = Some(account);
+            self.save_progress();
+            return;
+        }
+        let mut next = Progress::default();
+        if let Some(path) = self.saver.as_ref().map(Saver::path) {
+            if let Some(current) = self.account_id() {
+                let current = account_path(path, current);
+                let json = self.progress.json();
+                if let Err(err) = progress::write(&current, &json) {
+                    self.error = Some(format!("Could not store the progress: {err}"));
+                }
+            }
+            match Progress::load(&account_path(path, &account.id)) {
+                Ok((loaded, warning)) => {
+                    next = loaded;
+                    self.error = warning.or(self.error.take());
+                }
+                Err(err) => self.error = Some(format!("Could not read the progress: {err}")),
+            }
+        }
+        self.progress = next;
+        self.progress.account = Some(account);
+        self.save_progress();
+    }
+
+    fn save_progress(&mut self) {
+        if let Some(saver) = &self.saver {
+            saver.save(self.progress.json());
+        }
+    }
+
+    /// How many changes WaniKani has not got yet.
+    fn unsent(&self) -> usize {
+        self.progress.changes().len()
+    }
+
+    fn can_send(&self) -> bool {
+        let has_to_wait = self.retry_at.is_some_and(|time| Instant::now() < time);
+        self.client.is_some()
+            && self.is_verified
+            && !self.is_offline
+            && !has_to_wait
+            && !self.is_token_rejected
+    }
+
+    /// Whether changes are on their way, as opposed to waiting for something.
+    fn is_sending(&self) -> bool {
+        self.sending.is_some()
+            || (self.can_send() && self.progress.next_change(Utc::now()).is_some())
+    }
+
+    /// Starts what there is to do in the background.
+    fn work(&mut self) {
+        let has_to_wait = self.retry_at.is_some_and(|time| Instant::now() < time);
+        if self.client.is_none() || self.is_token_rejected || has_to_wait {
+            return;
+        }
+        self.retry_at = None;
+        self.send_next_change();
+
+        let is_studying = matches!(
+            self.screen,
+            Screen::LessonStudy | Screen::LessonQuiz | Screen::ReviewQuiz
+        );
+        let is_due = self
+            .synced_at
+            .is_none_or(|time| time.elapsed() >= SYNC_INTERVAL);
+        let is_idle = !is_studying && !self.is_sending();
+        if self.is_offline || !self.is_verified || (is_idle && (is_due || self.is_outdated)) {
+            self.start_sync();
+        }
+    }
+
+    fn send_next_change(&mut self) {
+        if self.sending.is_some() || !self.can_send() {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Some(change) = self.progress.next_change(Utc::now()).cloned() else {
+            return;
+        };
+        let id = change.id;
+        let job = Job {
+            client,
+            assignment_id: self.progress.assignment_id(change.subject_id),
+            change,
+        };
+        match self.jobs.send(job) {
+            Ok(()) => self.sending = Some(id),
+            Err(_) => {
+                self.error = Some("Sending stopped working. Restart the app.".to_string());
+                self.retry_at = Some(Instant::now() + RECONNECT_DELAY);
+            }
+        }
+    }
+
+    /// Adds a change to the current subject, to be sent in the background.
+    fn add_change(&mut self, kind: ChangeKind) {
+        let Some(subject) = self.current_subject() else {
+            return;
+        };
+        let (id, name) = (subject.id, subject.display_name());
+        let system_id = subject.data.spaced_repetition_system_id;
+        let change = self
+            .progress
+            .add(id, name.clone(), system_id, kind, Utc::now());
+        if let Some(change) = change
+            && change.from > 0
+        {
+            self.record_srs_change(change, &name);
+        }
+        self.save_progress();
+        self.send_next_change();
+    }
+
+    fn start_sync(&mut self) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        if self.is_syncing || self.should_quit {
+            return;
+        }
+        self.is_syncing = true;
+        self.is_outdated = false;
+        let sync = background::Sync {
+            session: self.session,
+            client,
+            database: self.database.clone(),
+            database_path: self.database_path.clone(),
+            updated_at: self.progress.updated_at.clone(),
+        };
+        background::spawn_sync(sync, self.event_sender.clone());
     }
 
     fn handle_key(&mut self, key: KeyEvent) {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            self.force_quit = self.should_quit;
             self.should_quit = true;
+            return;
+        }
+        if self.should_quit {
             return;
         }
 
@@ -239,20 +737,30 @@ impl TuiApp {
     fn handle_menu_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => self.should_quit = true,
+            KeyCode::Char('t') if self.sending.is_some() => {
+                self.error = Some("Still sending. Try again in a moment.".to_string());
+            }
             KeyCode::Char('t') => {
                 if let Err(err) = delete_stored_token() {
                     self.error = Some(format!("Could not delete saved token: {err}"));
                     return;
                 }
                 self.client = None;
-                self.summary = None;
-                self.username.clear();
+                self.stored_token = None;
+                self.session += 1;
+                self.is_syncing = false;
+                self.is_verified = false;
                 self.token_input.clear();
                 self.error = None;
-                self.status = Some("Logged out. Saved token removed.".to_string());
+                self.status = Some(match self.unsent() {
+                    0 => "Logged out. Saved token removed.".to_string(),
+                    count => format!(
+                        "Logged out. {count} unsent changes are kept until you sign in again."
+                    ),
+                });
                 self.screen = Screen::Login;
             }
-            KeyCode::Char('r') => self.open_limit_prompt(SessionMode::Reviews),
+            KeyCode::Char('r') => self.start_all_reviews(),
             KeyCode::Char('l') => self.open_limit_prompt(SessionMode::Lessons),
             _ => {}
         }
@@ -264,7 +772,11 @@ impl TuiApp {
                 self.error = None;
                 self.screen = Screen::Menu;
             }
-            KeyCode::Enter => self.start_session(mode),
+            KeyCode::Enter => {
+                let available = self.available_count(mode);
+                let limit = self.limit_input.parse().unwrap_or(available.min(10));
+                self.start_session(mode, limit.clamp(1, available.max(1)));
+            }
             KeyCode::Backspace => {
                 self.limit_input.pop();
             }
@@ -319,6 +831,7 @@ impl TuiApp {
                 KeyCode::Enter => self.resolve_lesson_feedback(),
                 KeyCode::Char('a') => self.accept_feedback_answer(false),
                 KeyCode::Char('s') => self.accept_feedback_answer(true),
+                KeyCode::Char('d') => self.ask_again_later(),
                 _ => {}
             }
             return;
@@ -333,6 +846,7 @@ impl TuiApp {
                 KeyCode::Enter => self.resolve_review_feedback(),
                 KeyCode::Char('a') => self.accept_feedback_answer(false),
                 KeyCode::Char('s') => self.accept_feedback_answer(true),
+                KeyCode::Char('d') => self.ask_again_later(),
                 _ => {}
             }
             return;
@@ -368,69 +882,101 @@ impl TuiApp {
             return;
         }
 
-        let client = WaniKaniClient::new(token);
-        match (client.user(), client.summary()) {
-            (Ok(user), Ok(summary)) => {
-                let save_status = save_stored_token(self.token_input.trim())
-                    .err()
-                    .map(|err| format!("Signed in, but could not save token: {err}"));
-                self.username = user.data.username;
-                self.summary = Some(summary);
-                self.client = Some(client);
+        self.sign_in(WaniKaniClient::new(token));
+    }
+
+    fn sign_in(&mut self, client: WaniKaniClient) {
+        let is_known = self.stored_token.as_ref() == Some(&client.token)
+            && self.progress.account.is_some()
+            && self.progress.is_synced();
+        if is_known {
+            // The progress is here already, so there is no need to wait for a connection.
+            self.status = None;
+            self.error = None;
+            self.is_verified = false;
+            self.open_session(client);
+            return;
+        }
+
+        match client.user() {
+            Ok(account) => {
                 self.error = None;
-                self.status = save_status;
-                self.screen = Screen::Menu;
+                self.switch_account(account);
+                if let Err(err) = save_stored_token(&client.token) {
+                    self.status = Some(format!("Signed in, but could not save token: {err}"));
+                } else {
+                    self.status = None;
+                }
+                self.stored_token = Some(client.token.clone());
+                self.is_verified = true;
+                self.open_session(client);
             }
-            (Err(err), _) | (_, Err(err)) => {
-                self.error = Some(format!("Login failed: {err}"));
-                self.token_input.clear();
-            }
+            Err(err) => match Failure::new(err.as_ref()) {
+                Failure::Connection => {
+                    self.error = Some(
+                        "Could not reach WaniKani. The first sign-in needs a connection."
+                            .to_string(),
+                    );
+                }
+                _ => {
+                    self.error = Some(format!("Login failed: {err}"));
+                    self.token_input.clear();
+                }
+            },
         }
     }
 
+    fn open_session(&mut self, client: WaniKaniClient) {
+        self.client = Some(client);
+        self.session += 1;
+        self.is_syncing = false;
+        self.is_offline = false;
+        self.is_token_rejected = false;
+        self.retry_at = None;
+        self.synced_at = None;
+        self.screen = Screen::Menu;
+        self.start_sync();
+    }
+
     fn open_limit_prompt(&mut self, mode: SessionMode) {
-        let available = self.available_count(mode);
-        if available == 0 {
-            self.error = Some(format!(
-                "No {} are available right now.",
-                mode.label_lower()
-            ));
+        if !self.check_available(mode) {
             return;
         }
 
         self.error = None;
         self.status = None;
-        self.limit_input = available.min(10).to_string();
+        self.limit_input = self.available_count(mode).min(10).to_string();
         self.screen = Screen::Limit(mode);
     }
 
-    fn start_session(&mut self, mode: SessionMode) {
-        let available = self.available_count(mode);
-        let limit = self
-            .limit_input
-            .parse::<usize>()
-            .unwrap_or(available.min(10))
-            .clamp(1, available);
+    fn start_all_reviews(&mut self) {
+        if self.check_available(SessionMode::Reviews) {
+            self.start_session(SessionMode::Reviews, usize::MAX);
+        }
+    }
 
+    fn check_available(&mut self, mode: SessionMode) -> bool {
+        let is_available = self.available_count(mode) > 0;
+        if !is_available {
+            self.error = Some(format!(
+                "No {} are available right now.",
+                mode.label_lower()
+            ));
+        }
+        is_available
+    }
+
+    fn start_session(&mut self, mode: SessionMode, limit: usize) {
         let Some(client) = self.client.as_ref() else {
             self.screen = Screen::Login;
             return;
         };
-        let Some(summary) = self.summary.as_ref() else {
-            self.error = Some("Summary is not loaded.".to_string());
-            return;
-        };
+        let mut ids = self.available(mode);
+        ids.truncate(limit);
 
-        let buckets = match mode {
-            SessionMode::Lessons => &summary.data.lessons,
-            SessionMode::Reviews => &summary.data.reviews,
-        };
-        let ids = collect_available_subject_ids(buckets, limit, Utc::now());
-
-        match (client.subjects(&ids), client.assignments_for_subjects(&ids)) {
-            (Ok(subjects), Ok(assignments)) => {
+        match self.load_subjects(client, &ids) {
+            Ok(subjects) => {
                 self.subjects = subjects;
-                self.assignments_by_subject = assignment_map(assignments);
                 self.subject_index = 0;
                 self.lesson_study_index = 0;
                 self.question = Question::Meaning;
@@ -438,8 +984,12 @@ impl TuiApp {
                 self.feedback = None;
                 self.incorrect_meaning_answers = 0;
                 self.incorrect_reading_answers = 0;
+                self.postponed.clear();
                 self.correct_answers = 0;
                 self.total_answers = 0;
+                self.streak = 0;
+                self.best_streak = 0;
+                self.level_ups = 0;
                 self.error = None;
                 self.status = None;
                 self.screen = match mode {
@@ -447,11 +997,49 @@ impl TuiApp {
                     SessionMode::Reviews => Screen::ReviewQuiz,
                 };
             }
-            (Err(err), _) | (_, Err(err)) => {
+            Err(err) => {
                 self.error = Some(format!("Could not start {}: {err}", mode.label_lower()));
                 self.screen = Screen::Menu;
             }
         }
+    }
+
+    /// Finds subjects in the local database, downloading any that are missing if possible.
+    fn load_subjects(
+        &self,
+        client: &WaniKaniClient,
+        ids: &[u64],
+    ) -> AppResult<Vec<ApiResource<SubjectData>>> {
+        let missing: Vec<u64> = ids
+            .iter()
+            .copied()
+            .filter(|id| self.database.subject(*id).is_none())
+            .collect();
+        if self.database.is_empty() && self.is_syncing {
+            return Err("the subjects are still loading. Try again in a moment".into());
+        }
+        let mut downloaded = HashMap::new();
+        if !missing.is_empty() && !self.is_offline {
+            match client.subjects(&missing) {
+                Ok(subjects) => {
+                    downloaded.extend(subjects.into_iter().map(|subject| (subject.id, subject)));
+                }
+                // Study the others.
+                Err(_) if missing.len() < ids.len() => {}
+                Err(err) => return Err(err),
+            }
+        }
+        let subjects: Vec<_> = ids
+            .iter()
+            .filter_map(|id| {
+                let stored = self.database.subject(*id).cloned();
+                stored.or_else(|| downloaded.remove(id))
+            })
+            .collect();
+        if subjects.is_empty() {
+            return Err("the subjects are not downloaded yet".into());
+        }
+        Ok(subjects)
     }
 
     fn grade_answer(&mut self, mode: SessionMode) {
@@ -466,7 +1054,7 @@ impl TuiApp {
         };
         let typed = match self.question {
             Question::Meaning => self.answer_input.trim().to_string(),
-            Question::Reading => self.answer_input.trim().to_hiragana(),
+            Question::Reading => to_hiragana(self.answer_input.trim()),
         };
         let grade = match self.question {
             Question::Meaning => grade_meaning_answer(&typed, &expected),
@@ -480,9 +1068,13 @@ impl TuiApp {
         };
         let correct = grade.is_accepted();
 
+        let previous_streak = self.streak;
         self.total_answers += 1;
         if correct {
             self.correct_answers += 1;
+            self.set_streak(previous_streak + 1);
+        } else {
+            self.set_streak(0);
         }
 
         let action = match mode {
@@ -515,16 +1107,45 @@ impl TuiApp {
         };
 
         self.feedback = Some(Feedback {
+            shown_at: Instant::now(),
+            previous_streak,
             correct,
             typo_accepted: grade == AnswerGrade::Typo,
             typed,
             expected,
             action,
             question: self.question,
+            is_saved: false,
         });
+        // A wrong answer can still be accepted, and a saved review cannot be changed.
+        if correct {
+            self.save_result();
+        }
+    }
+
+    /// Saves the current subject's result if it is complete and has not been saved yet.
+    fn save_result(&mut self) {
+        let Some(feedback) = self.feedback.as_mut() else {
+            return;
+        };
+        let action = feedback.action;
+        if std::mem::replace(&mut feedback.is_saved, true) {
+            return;
+        }
+        match action {
+            FeedbackAction::NextLesson => self.start_current_assignment(),
+            FeedbackAction::SubmitReview => self.submit_current_review(),
+            _ => {}
+        }
+    }
+
+    fn set_streak(&mut self, streak: usize) {
+        self.streak = streak;
+        self.best_streak = self.best_streak.max(streak);
     }
 
     fn resolve_lesson_feedback(&mut self) {
+        self.save_result();
         let Some(feedback) = self.feedback.take() else {
             return;
         };
@@ -534,9 +1155,8 @@ impl TuiApp {
             FeedbackAction::ContinueQuestion => {}
             FeedbackAction::NextLessonQuestion => self.question = Question::Reading,
             FeedbackAction::NextLesson => {
-                self.start_current_assignment();
                 self.subject_index += 1;
-                self.question = Question::Meaning;
+                self.start_item();
                 if self.subject_index >= self.subjects.len() {
                     self.screen = Screen::Done(SessionMode::Lessons);
                 } else {
@@ -548,6 +1168,7 @@ impl TuiApp {
     }
 
     fn resolve_review_feedback(&mut self) {
+        self.save_result();
         let Some(feedback) = self.feedback.take() else {
             return;
         };
@@ -556,11 +1177,8 @@ impl TuiApp {
         match feedback.action {
             FeedbackAction::NextReviewQuestion => self.question = Question::Reading,
             FeedbackAction::SubmitReview => {
-                self.submit_current_review();
                 self.subject_index += 1;
-                self.question = Question::Meaning;
-                self.incorrect_meaning_answers = 0;
-                self.incorrect_reading_answers = 0;
+                self.start_item();
                 if self.subject_index >= self.subjects.len() {
                     self.screen = Screen::Done(SessionMode::Reviews);
                 }
@@ -569,37 +1187,84 @@ impl TuiApp {
         }
     }
 
+    /// Sets up the current item's questions, from where they were left if it was postponed.
+    fn start_item(&mut self) {
+        let id = self.current_subject().map(|subject| subject.id);
+        let postponed = id.and_then(|id| self.postponed.remove(&id));
+        let item = postponed.unwrap_or(Postponed {
+            question: Question::Meaning,
+            incorrect_meaning_answers: 0,
+            incorrect_reading_answers: 0,
+        });
+        self.question = item.question;
+        self.incorrect_meaning_answers = item.incorrect_meaning_answers;
+        self.incorrect_reading_answers = item.incorrect_reading_answers;
+    }
+
+    /// Discards a wrong answer and moves its item to the end of the session.
+    fn ask_again_later(&mut self) {
+        let Some(feedback) = self.feedback.take_if(|feedback| !feedback.correct) else {
+            return;
+        };
+
+        self.total_answers = self.total_answers.saturating_sub(1);
+        self.set_streak(feedback.previous_streak);
+        if self.screen == Screen::ReviewQuiz {
+            self.forget_incorrect_answer(feedback.question);
+        }
+
+        if self.subject_index < self.subjects.len() {
+            let subject = self.subjects.remove(self.subject_index);
+            let item = Postponed {
+                question: feedback.question,
+                incorrect_meaning_answers: self.incorrect_meaning_answers,
+                incorrect_reading_answers: self.incorrect_reading_answers,
+            };
+            self.postponed.insert(subject.id, item);
+            self.subjects.push(subject);
+        }
+        self.answer_input.clear();
+        self.start_item();
+    }
+
+    fn forget_incorrect_answer(&mut self, question: Question) {
+        let incorrect_answers = match question {
+            Question::Meaning => &mut self.incorrect_meaning_answers,
+            Question::Reading => &mut self.incorrect_reading_answers,
+        };
+        *incorrect_answers = incorrect_answers.saturating_sub(1);
+    }
+
     fn accept_feedback_answer(&mut self, add_synonym: bool) {
         let Some(feedback) = self.feedback.as_ref() else {
             return;
         };
 
+        let question = feedback.question;
+        let is_synonym_allowed = question == Question::Meaning;
         if feedback.correct
-            || feedback.question != Question::Meaning
+            || (add_synonym && !is_synonym_allowed)
             || feedback.typed.trim().is_empty()
         {
             return;
         }
         let typed = feedback.typed.trim().to_string();
+        let streak = feedback.previous_streak + 1;
 
         if add_synonym {
-            match self.add_current_meaning_synonym(&typed) {
-                Ok(()) => self.status = Some("Synonym added and answer accepted.".to_string()),
-                Err(err) => {
-                    self.status = Some(format!("Could not add synonym: {err}"));
-                    return;
-                }
-            }
+            self.add_current_meaning_synonym(typed);
+            self.status = Some("Synonym added and answer accepted.".to_string());
         } else {
             self.status = Some("Answer accepted for this session.".to_string());
         }
 
         self.correct_answers += 1;
-        if self.screen == Screen::ReviewQuiz && self.incorrect_meaning_answers > 0 {
-            self.incorrect_meaning_answers -= 1;
+        self.set_streak(streak);
+        if self.screen == Screen::ReviewQuiz {
+            self.forget_incorrect_answer(question);
         }
 
-        let action = self.accepted_meaning_action();
+        let action = self.accepted_action(question);
         if let Some(feedback) = self.feedback.as_mut() {
             feedback.correct = true;
             feedback.typo_accepted = false;
@@ -613,11 +1278,11 @@ impl TuiApp {
         }
     }
 
-    fn accepted_meaning_action(&self) -> FeedbackAction {
-        let has_reading_question = self
-            .current_subject()
-            .map(ApiResource::has_reading_question)
-            .unwrap_or(false);
+    fn accepted_action(&self, question: Question) -> FeedbackAction {
+        let has_reading_question = question == Question::Meaning
+            && self
+                .current_subject()
+                .is_some_and(ApiResource::has_reading_question);
 
         match self.screen {
             Screen::LessonQuiz => {
@@ -638,65 +1303,25 @@ impl TuiApp {
         }
     }
 
-    fn add_current_meaning_synonym(&self, synonym: &str) -> AppResult<()> {
-        let client = self
-            .client
-            .as_ref()
-            .ok_or_else(|| "not signed in".to_string())?;
-        let subject = self
-            .current_subject()
-            .ok_or_else(|| "no current subject".to_string())?;
-
-        client.add_meaning_synonym(subject.id, synonym)
+    fn add_current_meaning_synonym(&mut self, synonym: String) {
+        self.add_change(ChangeKind::AddSynonym(synonym));
     }
 
     fn start_current_assignment(&mut self) {
-        let Some(client) = self.client.as_ref() else {
-            return;
-        };
-        let Some(subject) = self.current_subject() else {
-            return;
-        };
-        let Some(assignment_id) = self.assignments_by_subject.get(&subject.id).copied() else {
-            self.status = Some("No assignment found for this lesson.".to_string());
-            return;
-        };
-
-        self.status = match client.start_assignment(assignment_id) {
-            Ok(_) => Some("Lesson started in WaniKani.".to_string()),
-            Err(err) => Some(format!("Could not start lesson: {err}")),
-        };
-        let write_status = self.status.clone();
-        self.refresh_summary();
-        if self.status.is_none() {
-            self.status = write_status;
-        }
+        self.add_change(ChangeKind::StartLesson);
     }
 
     fn submit_current_review(&mut self) {
-        let Some(client) = self.client.as_ref() else {
-            return;
-        };
-        let Some(subject) = self.current_subject() else {
-            return;
-        };
-        let Some(assignment_id) = self.assignments_by_subject.get(&subject.id).copied() else {
-            self.status = Some("No assignment found for this review.".to_string());
-            return;
-        };
+        self.add_change(ChangeKind::Review {
+            incorrect_meaning_answers: self.incorrect_meaning_answers,
+            incorrect_reading_answers: self.incorrect_reading_answers,
+        });
+    }
 
-        self.status = match client.create_review(
-            assignment_id,
-            self.incorrect_meaning_answers,
-            self.incorrect_reading_answers,
-        ) {
-            Ok(_) => Some("Review submitted.".to_string()),
-            Err(err) => Some(format!("Could not submit review: {err}")),
-        };
-        let write_status = self.status.clone();
-        self.refresh_summary();
-        if self.status.is_none() {
-            self.status = write_status;
+    fn record_srs_change(&mut self, change: SrsChange, display_name: &str) {
+        if change.is_level_up() {
+            self.level_ups += 1;
+            self.notification = Some(change.notification(display_name));
         }
     }
 
@@ -704,29 +1329,15 @@ impl TuiApp {
         self.subjects.get(self.subject_index)
     }
 
-    fn available_count(&self, mode: SessionMode) -> usize {
-        let Some(summary) = self.summary.as_ref() else {
-            return 0;
-        };
+    fn available(&self, mode: SessionMode) -> Vec<u64> {
         match mode {
-            SessionMode::Lessons => {
-                unique_available_subject_count(&summary.data.lessons, Utc::now())
-            }
-            SessionMode::Reviews => {
-                unique_available_subject_count(&summary.data.reviews, Utc::now())
-            }
+            SessionMode::Lessons => self.progress.lessons(&self.database, Utc::now()),
+            SessionMode::Reviews => self.progress.reviews(&self.database, Utc::now()),
         }
     }
 
-    fn refresh_summary(&mut self) {
-        let Some(client) = self.client.as_ref() else {
-            return;
-        };
-
-        match client.summary() {
-            Ok(summary) => self.summary = Some(summary),
-            Err(err) => self.status = Some(format!("Could not refresh summary: {err}")),
-        }
+    fn available_count(&self, mode: SessionMode) -> usize {
+        self.available(mode).len()
     }
 
     fn render_login(&self, frame: &mut Frame) {
@@ -779,26 +1390,29 @@ impl TuiApp {
             .direction(Direction::Vertical)
             .margin(1)
             .constraints([
-                Constraint::Length(5),
-                Constraint::Length(8),
-                Constraint::Min(3),
+                Constraint::Length(3),
+                Constraint::Length(6),
+                Constraint::Min(0),
                 Constraint::Length(3),
             ])
             .split(outer);
 
-        let header = Paragraph::new(vec![
-            Line::from(vec![
-                Span::styled(
-                    "WaniKani TUI",
-                    Style::default().add_modifier(Modifier::BOLD),
-                ),
-                Span::raw("  "),
-                Span::styled(&self.username, Style::default().fg(Color::Cyan)),
-            ]),
-            Line::from(""),
-            Line::from("Use the keyboard to choose a study session."),
-        ])
-        .block(Block::default().borders(Borders::ALL));
+        let account = self.progress.account.as_ref();
+        let username = account.map_or("", |account| account.username.as_str());
+        let header = Paragraph::new(Line::from(vec![
+            Span::styled(
+                "WaniKani TUI",
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("  "),
+            Span::styled(username, Style::default().fg(Color::Cyan)),
+            Span::styled(self.connection_label(), Style::default().fg(Color::Yellow)),
+        ]))
+        .block(
+            Block::default()
+                .title_bottom(" r: reviews  l: lessons  t: log out  q: quit ")
+                .borders(Borders::ALL),
+        );
         frame.render_widget(header, chunks[0]);
 
         let cards = Layout::default()
@@ -822,16 +1436,52 @@ impl TuiApp {
         );
         frame.render_widget(reviews, cards[1]);
 
-        let menu = List::new([
-            ListItem::new("r  Start reviews"),
-            ListItem::new("l  Start lessons"),
-            ListItem::new("t  Log out and remove saved token"),
-            ListItem::new("q  Quit"),
-        ])
-        .block(Block::default().title("Actions").borders(Borders::ALL));
-        frame.render_widget(menu, chunks[2]);
+        self.dashboard().render(frame, chunks[2]);
 
-        self.render_status_panel(frame, chunks[3], "Ready.");
+        let fallback = if self.is_offline {
+            "Offline. Progress is kept here and sent when there is a connection."
+        } else if self.is_sending() {
+            "Sending..."
+        } else if self.is_syncing && !self.progress.is_synced() {
+            "Downloading your progress..."
+        } else if self.is_syncing {
+            "Updating..."
+        } else {
+            "Ready."
+        };
+        self.render_status_panel(frame, chunks[3], fallback);
+    }
+
+    fn dashboard(&self) -> Dashboard<'_> {
+        let now = Local::now();
+        let utc = now.with_timezone(&Utc);
+        let upcoming = self.progress.upcoming_reviews(&self.database, utc);
+        let mistakes = self.progress.history.mistakes(utc).into_iter();
+        let mistakes = mistakes
+            .filter_map(|id| self.database.subject(id))
+            .map(|subject| Mistake {
+                name: subject.display_name(),
+                color: subject.kind_color(),
+            });
+        Dashboard {
+            today: now.date_naive(),
+            reviews: self.available_count(SessionMode::Reviews),
+            forecast: Forecast::new(&upcoming, now),
+            history: &self.progress.history,
+            mistakes: mistakes.collect(),
+        }
+    }
+
+    /// Whether there is no connection, and how many changes are waiting for one.
+    fn connection_label(&self) -> String {
+        let mut label = String::new();
+        if self.is_offline {
+            label.push_str("  Offline");
+        }
+        if self.unsent() > 0 {
+            label.push_str(&format!("  {} unsent", self.unsent()));
+        }
+        label
     }
 
     fn render_limit(&self, frame: &mut Frame, mode: SessionMode) {
@@ -869,18 +1519,26 @@ impl TuiApp {
             return;
         };
 
+        // Mnemonics can be long, so the subject takes at most half of the space.
         let outer = frame.area();
+        let max_header = outer.height / 2;
+        let (header, header_height) = self.subject_header_at(
+            subject,
+            SessionMode::Lessons,
+            self.lesson_study_index,
+            outer.width.saturating_sub(2),
+            max_header,
+        );
         let chunks = Layout::default()
             .direction(Direction::Vertical)
-            .margin(1)
+            .horizontal_margin(1)
             .constraints([
-                Constraint::Length(6),
-                Constraint::Min(12),
-                Constraint::Length(3),
+                Constraint::Length(header_height),
+                Constraint::Min(0),
+                Constraint::Length(STATUS_HEIGHT),
             ])
             .split(outer);
 
-        let header = self.subject_header_at(subject, SessionMode::Lessons, self.lesson_study_index);
         frame.render_widget(header, chunks[0]);
 
         let mut lines = vec![
@@ -919,7 +1577,7 @@ impl TuiApp {
         self.render_status_panel(
             frame,
             chunks[2],
-            "Left/p previous. Right/n next. Enter starts the batch quiz. Esc returns to menu.",
+            "Left/p previous. Right/n next. Enter starts the quiz. Esc returns to menu.",
         );
     }
 
@@ -929,78 +1587,76 @@ impl TuiApp {
         };
 
         let outer = frame.area();
+        let max_header = outer
+            .height
+            .saturating_sub(QUIZ_PANELS_HEIGHT + STATUS_HEIGHT);
+        let (header, header_height) = self.subject_header_at(
+            subject,
+            mode,
+            self.subject_index,
+            outer.width.saturating_sub(2),
+            max_header,
+        );
         let chunks = Layout::default()
             .direction(Direction::Vertical)
-            .margin(1)
+            .horizontal_margin(1)
             .constraints([
-                Constraint::Length(6),
-                Constraint::Length(6),
-                Constraint::Min(6),
-                Constraint::Length(3),
+                Constraint::Length(header_height),
+                Constraint::Min(0),
+                Constraint::Length(STATUS_HEIGHT),
             ])
             .split(outer);
 
-        frame.render_widget(
-            self.subject_header_at(subject, mode, self.subject_index),
-            chunks[0],
-        );
-
-        let question_title = match self.question {
-            Question::Meaning => "Meaning",
-            Question::Reading => "Reading",
+        frame.render_widget(header, chunks[0]);
+        let hint = if self.is_offline {
+            format!(
+                "Esc returns to menu. Ctrl+C quits.{}",
+                self.connection_label()
+            )
+        } else {
+            "Esc returns to menu. Ctrl+C quits.".to_string()
         };
-        let answer = match self.question {
-            Question::Meaning => self.answer_input.clone(),
-            Question::Reading => self.answer_input.to_hiragana(),
+        let Some(feedback) = self.feedback.as_ref() else {
+            self.render_question(frame, chunks[1]);
+            self.render_status_panel(frame, chunks[2], &hint);
+            return;
+        };
+
+        // The feedback replaces the hint if it needs the room, but not a message.
+        let needed = feedback_height(feedback, chunks[1].width);
+        let has_message = self.error.is_some() || self.status.is_some();
+        let shows_status = has_message || needed <= chunks[1].height;
+        let bottom = if shows_status {
+            chunks[1].bottom()
+        } else {
+            chunks[2].bottom()
+        };
+        let top = chunks[1].y.min(bottom.saturating_sub(needed));
+        let area = Rect {
+            y: top,
+            height: bottom - top,
+            ..chunks[1]
+        };
+        frame.render_widget(Clear, area);
+        render_feedback(frame, area, feedback, self.streak);
+        if shows_status {
+            self.render_status_panel(frame, chunks[2], &hint);
+        }
+    }
+
+    fn render_question(&self, frame: &mut Frame, area: Rect) {
+        let (title, answer) = match self.question {
+            Question::Meaning => ("Meaning", self.answer_input.clone()),
+            Question::Reading => ("Reading", to_hiragana(&self.answer_input)),
+        };
+        let area = Rect {
+            height: ANSWER_HEIGHT.min(area.height),
+            ..area
         };
         let input = Paragraph::new(answer)
             .style(Style::default().fg(Color::Yellow))
-            .block(Block::default().title(question_title).borders(Borders::ALL));
-        frame.render_widget(input, chunks[1]);
-
-        if let Some(feedback) = self.feedback.as_ref() {
-            let title = if feedback.correct {
-                if feedback.typo_accepted {
-                    "Correct - typo accepted"
-                } else {
-                    "Correct"
-                }
-            } else {
-                "Incorrect"
-            };
-            let style = if feedback.correct {
-                Style::default().fg(Color::Green)
-            } else {
-                Style::default().fg(Color::Red)
-            };
-            let mut feedback_text = vec![
-                Line::styled(title, style.add_modifier(Modifier::BOLD)),
-                Line::from(""),
-                Line::from(format!("You typed: {}", feedback.typed)),
-                Line::from(format!("Correct answer: {}", feedback.expected.join(", "))),
-                Line::from(""),
-            ];
-            if !feedback.correct && feedback.question == Question::Meaning {
-                feedback_text.push(Line::from("a accepts your answer for this session."));
-                feedback_text.push(Line::from("s adds it as a synonym and accepts it."));
-            }
-            feedback_text.push(Line::from("Press Enter to continue."));
-            let panel = Paragraph::new(feedback_text)
-                .wrap(Wrap { trim: true })
-                .block(Block::default().title("Feedback").borders(Borders::ALL));
-            frame.render_widget(panel, chunks[2]);
-        } else {
-            let help = match self.question {
-                Question::Meaning => "Type the English meaning and press Enter.",
-                Question::Reading => "Type romaji; it appears as kana here. Press Enter to submit.",
-            };
-            let panel = Paragraph::new(help)
-                .wrap(Wrap { trim: true })
-                .block(Block::default().title("Prompt").borders(Borders::ALL));
-            frame.render_widget(panel, chunks[2]);
-        }
-
-        self.render_status_panel(frame, chunks[3], "Esc returns to menu. Ctrl+C quits.");
+            .block(Block::default().title(title).borders(Borders::ALL));
+        frame.render_widget(input, area);
     }
 
     fn render_done(&self, frame: &mut Frame, mode: SessionMode) {
@@ -1011,10 +1667,22 @@ impl TuiApp {
             Line::styled(title, Style::default().add_modifier(Modifier::BOLD)),
             Line::from(""),
             Line::from(format!(
-                "Answers: {}/{} correct",
-                self.correct_answers, self.total_answers
+                "Answers: {}/{} correct ({}%)",
+                self.correct_answers,
+                self.total_answers,
+                self.correct_answers * 100 / self.total_answers.max(1)
             )),
+            Line::styled(
+                format!("Best combo: x{}", self.best_streak),
+                Style::default().fg(effects::streak_color(self.best_streak)),
+            ),
         ];
+        if self.level_ups > 0 {
+            lines.push(Line::styled(
+                format!("Leveled up: {}", self.level_ups),
+                Style::default().fg(Color::Green),
+            ));
+        }
         if let Some(status) = self.status.as_ref() {
             lines.push(Line::from(""));
             lines.push(Line::from(status.as_str()));
@@ -1028,30 +1696,106 @@ impl TuiApp {
         frame.render_widget(panel, area);
     }
 
+    /// Builds the panel showing the subject, and the height it needs including borders.
+    ///
+    /// The subject is drawn as pixel art if that fits in `width` by `max_height`.
     fn subject_header_at(
         &self,
         subject: &ApiResource<SubjectData>,
         mode: SessionMode,
         index: usize,
-    ) -> Paragraph<'static> {
+        width: u16,
+        max_height: u16,
+    ) -> (Paragraph<'static>, u16) {
         let progress = format!(
-            "{} {}/{}",
+            " {} {}/{} ",
             mode.singular_title(),
             index + 1,
             self.subjects.len()
         );
-        let kind = subject.kind_label().to_string();
-        let display_name = subject.display_name();
-        let lines = vec![
-            Line::from(vec![
-                Span::styled(progress, Style::default().fg(Color::Cyan)),
-                Span::raw("  "),
-                Span::styled(kind, Style::default().fg(Color::Yellow)),
-            ]),
-            Line::from(""),
-            Line::styled(display_name, Style::default().add_modifier(Modifier::BOLD)),
-        ];
-        Paragraph::new(lines).block(Block::default().borders(Borders::ALL))
+        let mut title = Line::from(vec![
+            Span::styled(progress, Style::default().fg(Color::Cyan)),
+            Span::styled(
+                format!("{} ", subject.kind_label()),
+                Style::default().fg(Color::Yellow),
+            ),
+        ]);
+        if self.screen != Screen::LessonStudy && self.streak >= 2 {
+            title.push_span(Span::styled(
+                format!("─ Combo x{} ", self.streak),
+                Style::default()
+                    .fg(effects::streak_color(self.streak))
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        let bar_width = f64::from(width) * self.progress();
+        let progress_bar = Line::styled(
+            "━".repeat(bar_width as usize),
+            Style::default().fg(Color::Green),
+        );
+
+        let is_radical = subject.object == "radical";
+        let text = match subject.characters() {
+            Some(characters) => Some(characters.to_string()),
+            None if is_radical => pixel::radical(&subject.data.slug),
+            None => None,
+        };
+        let pixel_art = text.and_then(|text| {
+            pixel::render(&text, width.into(), max_height.saturating_sub(2).into())
+        });
+        let mut lines: Vec<Line> = match pixel_art {
+            Some(lines) => lines,
+            None => vec![Line::styled(
+                subject.display_name(),
+                Style::default().add_modifier(Modifier::BOLD),
+            )],
+        };
+
+        // Keep the strokes off the edges of the background if there is room.
+        if lines.len() as u16 + 4 <= max_height {
+            lines.insert(0, Line::default());
+            lines.push(Line::default());
+        }
+
+        let is_flashing = self
+            .celebration_elapsed()
+            .is_some_and(|elapsed| elapsed < effects::FLASH);
+        let background = if is_flashing {
+            effects::FLASH_COLOR
+        } else {
+            subject.kind_color()
+        };
+
+        let height = lines.len() as u16 + 2;
+        let header = Paragraph::new(lines)
+            .alignment(Alignment::Center)
+            .style(Style::default().fg(SUBJECT_INK).bg(background))
+            .block(
+                Block::default()
+                    .title(title)
+                    .title_bottom(progress_bar)
+                    .borders(Borders::TOP | Borders::BOTTOM)
+                    .border_style(Style::reset()),
+            );
+        (header, height)
+    }
+
+    /// How much of the session is done, from 0 to 1.
+    fn progress(&self) -> f64 {
+        let total = self.subjects.len().max(1) as f64;
+        if self.screen == Screen::LessonStudy {
+            return (self.lesson_study_index + 1) as f64 / total;
+        }
+
+        let current = match self.feedback.as_ref().map(|feedback| feedback.action) {
+            Some(FeedbackAction::NextLesson | FeedbackAction::SubmitReview) => 1.0,
+            Some(FeedbackAction::NextLessonQuestion | FeedbackAction::NextReviewQuestion) => 0.5,
+            Some(FeedbackAction::ContinueQuestion) | None => match self.question {
+                Question::Meaning => 0.0,
+                Question::Reading => 0.5,
+            },
+        };
+        (self.subject_index as f64 + current) / total
     }
 
     fn render_status_panel(&self, frame: &mut Frame, area: Rect, fallback: &str) {
@@ -1065,10 +1809,15 @@ impl TuiApp {
         } else {
             Color::Gray
         };
+        let borders = if area.height < 3 {
+            Borders::NONE
+        } else {
+            Borders::ALL
+        };
         let status = Paragraph::new(message)
             .style(Style::default().fg(color))
             .wrap(Wrap { trim: true })
-            .block(Block::default().borders(Borders::ALL));
+            .block(Block::default().borders(borders));
         frame.render_widget(status, area);
     }
 }
@@ -1099,27 +1848,90 @@ impl SessionMode {
 #[derive(Clone)]
 struct WaniKaniClient {
     token: String,
+    base: String,
+    agent: ureq::Agent,
 }
 
 impl WaniKaniClient {
     fn new(token: String) -> Self {
-        Self { token }
+        Self::with_base(token, API_BASE.to_string())
     }
 
-    fn user(&self) -> AppResult<UserResponse> {
-        self.get_json(&format!("{API_BASE}/user"))
+    fn with_base(token: String, base: String) -> Self {
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(10))
+            .timeout_read(Duration::from_secs(30))
+            .timeout_write(Duration::from_secs(30))
+            .build();
+        Self { token, base, agent }
     }
 
-    fn summary(&self) -> AppResult<SummaryResponse> {
-        self.get_json(&format!("{API_BASE}/summary"))
+    fn url(&self, path: &str) -> String {
+        format!("{}/{path}", self.base)
+    }
+
+    fn updated_subjects(
+        &self,
+        updated_after: Option<&str>,
+    ) -> AppResult<(Vec<ApiResource<SubjectData>>, Option<String>)> {
+        self.updated("subjects", updated_after)
+    }
+
+    fn updated_assignments(
+        &self,
+        updated_after: Option<&str>,
+    ) -> AppResult<(Vec<Assignment>, Option<String>)> {
+        self.updated("assignments", updated_after)
+    }
+
+    fn srs_systems(&self) -> AppResult<Vec<SrsSystem>> {
+        Ok(self.updated("spaced_repetition_systems", None)?.0)
+    }
+
+    /// Downloads everything in a collection that was updated after a time, or all there is. Also
+    /// returns when the newest of it was updated.
+    fn updated<T>(
+        &self,
+        collection: &str,
+        updated_after: Option<&str>,
+    ) -> AppResult<(Vec<T>, Option<String>)>
+    where
+        T: for<'de> Deserialize<'de>,
+    {
+        let mut items = Vec::new();
+        let mut updated_at = None;
+        let mut next_url = Some(match updated_after {
+            Some(time) => self.url(&format!("{collection}?updated_after={time}")),
+            None => self.url(collection),
+        });
+        while let Some(url) = next_url {
+            // The token must not be sent anywhere else.
+            if !url.starts_with(&format!("{}/", self.base)) {
+                return Err(format!("unexpected page address {url}").into());
+            }
+            let page: CollectionResponse<T> = retry(|| self.get_json(&url))?;
+            items.extend(page.data);
+            updated_at = updated_at.or(page.data_updated_at);
+            next_url = page.pages.and_then(|pages| pages.next_url);
+        }
+        Ok((items, updated_at))
+    }
+
+    fn user(&self) -> AppResult<Account> {
+        let response: UserResponse = self.get_json(&self.url("user"))?;
+        Ok(response.data)
+    }
+
+    fn assignment(&self, id: u64) -> AppResult<Assignment> {
+        retry(|| self.get_json(&self.url(&format!("assignments/{id}"))))
     }
 
     fn subjects(&self, subject_ids: &[u64]) -> AppResult<Vec<ApiResource<SubjectData>>> {
         let mut subjects = Vec::new();
         for chunk in subject_ids.chunks(100) {
             let ids = join_ids(chunk);
-            let url = format!("{API_BASE}/subjects?ids={ids}");
-            let page: CollectionResponse<SubjectData> = self.get_json(&url)?;
+            let url = self.url(&format!("subjects?ids={ids}"));
+            let page: CollectionResponse<ApiResource<SubjectData>> = self.get_json(&url)?;
             subjects.extend(page.data);
         }
 
@@ -1137,42 +1949,42 @@ impl WaniKaniClient {
         Ok(subjects)
     }
 
-    fn assignments_for_subjects(
-        &self,
-        subject_ids: &[u64],
-    ) -> AppResult<Vec<ApiResource<AssignmentData>>> {
-        let mut assignments = Vec::new();
-        for chunk in subject_ids.chunks(100) {
-            let ids = join_ids(chunk);
-            let url = format!("{API_BASE}/assignments?subject_ids={ids}");
-            let page: CollectionResponse<AssignmentData> = self.get_json(&url)?;
-            assignments.extend(page.data);
-        }
-        Ok(assignments)
-    }
-
-    fn start_assignment(&self, assignment_id: u64) -> AppResult<()> {
-        let url = format!("{API_BASE}/assignments/{assignment_id}/start");
-        let body = serde_json::json!({ "assignment": {} });
-        self.put_json(&url, body)?;
-        Ok(())
-    }
-
-    fn create_review(
+    fn start_assignment(
         &self,
         assignment_id: u64,
+        started_at: Option<DateTime<Utc>>,
+    ) -> AppResult<Assignment> {
+        let url = self.url(&format!("assignments/{assignment_id}/start"));
+        let mut body = serde_json::json!({ "assignment": {} });
+        if let Some(time) = started_at {
+            body["assignment"]["started_at"] = api_time(time).into();
+        }
+        let response = retry(|| self.put_json(&url, body.clone()))?;
+        Ok(serde_json::from_value(response)?)
+    }
+
+    /// Returns the resulting assignment, if WaniKani reports it.
+    fn create_review(
+        &self,
+        subject_id: u64,
         incorrect_meaning_answers: u32,
         incorrect_reading_answers: u32,
-    ) -> AppResult<()> {
-        let body = serde_json::json!({
+        created_at: Option<DateTime<Utc>>,
+    ) -> AppResult<Option<Assignment>> {
+        let mut body = serde_json::json!({
             "review": {
-                "assignment_id": assignment_id,
+                "subject_id": subject_id,
                 "incorrect_meaning_answers": incorrect_meaning_answers,
                 "incorrect_reading_answers": incorrect_reading_answers
             }
         });
-        self.post_json(&format!("{API_BASE}/reviews"), body)?;
-        Ok(())
+        if let Some(time) = created_at {
+            body["review"]["created_at"] = api_time(time).into();
+        }
+        let url = self.url("reviews");
+        let response = retry(|| self.post_json(&url, body.clone()))?;
+        let assignment = response.pointer("/resources_updated/assignment").cloned();
+        Ok(assignment.and_then(|json| serde_json::from_value(json).ok()))
     }
 
     fn add_meaning_synonym(&self, subject_id: u64, synonym: &str) -> AppResult<()> {
@@ -1197,7 +2009,7 @@ impl WaniKaniClient {
                         "meaning_synonyms": synonyms
                     }
                 });
-                self.put_json(&format!("{API_BASE}/study_materials/{}", material.id), body)?;
+                self.put_json(&self.url(&format!("study_materials/{}", material.id)), body)?;
             }
             None => {
                 let body = serde_json::json!({
@@ -1206,7 +2018,7 @@ impl WaniKaniClient {
                         "meaning_synonyms": [synonym]
                     }
                 });
-                self.post_json(&format!("{API_BASE}/study_materials"), body)?;
+                self.post_json(&self.url("study_materials"), body)?;
             }
         }
 
@@ -1217,8 +2029,8 @@ impl WaniKaniClient {
         &self,
         subject_id: u64,
     ) -> AppResult<Option<ApiResource<StudyMaterialData>>> {
-        let url = format!("{API_BASE}/study_materials?subject_ids={subject_id}");
-        let page: CollectionResponse<StudyMaterialData> = self.get_json(&url)?;
+        let url = self.url(&format!("study_materials?subject_ids={subject_id}"));
+        let page: CollectionResponse<ApiResource<StudyMaterialData>> = self.get_json(&url)?;
         Ok(page.data.into_iter().next())
     }
 
@@ -1226,7 +2038,9 @@ impl WaniKaniClient {
     where
         T: for<'de> Deserialize<'de>,
     {
-        let response = ureq::get(url)
+        let response = self
+            .agent
+            .get(url)
             .set("Authorization", &format!("Bearer {}", self.token))
             .set("Wanikani-Revision", "20170710")
             .call()
@@ -1235,7 +2049,9 @@ impl WaniKaniClient {
     }
 
     fn put_json(&self, url: &str, body: serde_json::Value) -> AppResult<serde_json::Value> {
-        let response = ureq::put(url)
+        let response = self
+            .agent
+            .put(url)
             .set("Authorization", &format!("Bearer {}", self.token))
             .set("Wanikani-Revision", "20170710")
             .send_json(body)
@@ -1244,7 +2060,9 @@ impl WaniKaniClient {
     }
 
     fn post_json(&self, url: &str, body: serde_json::Value) -> AppResult<serde_json::Value> {
-        let response = ureq::post(url)
+        let response = self
+            .agent
+            .post(url)
             .set("Authorization", &format!("Bearer {}", self.token))
             .set("Wanikani-Revision", "20170710")
             .send_json(body)
@@ -1253,12 +2071,59 @@ impl WaniKaniClient {
     }
 }
 
+/// Formats a time like WaniKani does.
+fn api_time(time: DateTime<Utc>) -> String {
+    time.to_rfc3339_opts(SecondsFormat::Micros, true)
+}
+
+/// Runs a request again if it failed for a reason that may pass.
+fn retry<T>(request: impl Fn() -> AppResult<T>) -> AppResult<T> {
+    for attempt in 0..RETRIES {
+        let error = match request() {
+            Ok(value) => return Ok(value),
+            Err(error) => error,
+        };
+        let delay = error
+            .downcast_ref::<ApiError>()
+            .and_then(|error| error.retry_delay(attempt));
+        match delay {
+            Some(delay) => thread::sleep(delay),
+            None => return Err(error),
+        }
+    }
+    request()
+}
+
 #[derive(Debug)]
-struct ApiError(String);
+struct ApiError {
+    message: String,
+    /// The HTTP status, or `None` if there was no response.
+    status: Option<u16>,
+    /// When the rate limit resets, in seconds since the epoch.
+    rate_limit_reset: Option<i64>,
+}
+
+impl ApiError {
+    /// How long to wait before trying again, or `None` if that would not help.
+    fn retry_delay(&self, attempt: u32) -> Option<Duration> {
+        let backoff = RETRY_DELAY * 2u32.pow(attempt);
+        match self.status {
+            Some(429) => Some(match self.rate_limit_reset {
+                Some(reset) => {
+                    let seconds = (reset - Utc::now().timestamp() + 1).clamp(0, 60);
+                    Duration::from_secs(seconds.unsigned_abs())
+                }
+                None => backoff,
+            }),
+            None | Some(500..) => Some(backoff),
+            Some(_) => None,
+        }
+    }
+}
 
 impl fmt::Display for ApiError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
+        formatter.write_str(&self.message)
     }
 }
 
@@ -1268,17 +2133,28 @@ impl From<ureq::Error> for ApiError {
     fn from(error: ureq::Error) -> Self {
         match error {
             ureq::Error::Status(code, response) => {
-                let message = response
+                let rate_limit_reset = response
+                    .header("RateLimit-Reset")
+                    .and_then(|reset| reset.parse().ok());
+                let body = response
                     .into_string()
                     .unwrap_or_else(|_| "no response body".to_string());
-                Self(format!("WaniKani returned HTTP {code}: {message}"))
+                Self {
+                    message: format!("WaniKani returned HTTP {code}: {body}"),
+                    status: Some(code),
+                    rate_limit_reset,
+                }
             }
-            ureq::Error::Transport(transport) => Self(format!("network error: {transport}")),
+            ureq::Error::Transport(transport) => Self {
+                message: format!("network error: {transport}"),
+                status: None,
+                rate_limit_reset: None,
+            },
         }
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct ApiResource<T> {
     id: u64,
     object: String,
@@ -1287,45 +2163,34 @@ struct ApiResource<T> {
 
 #[derive(Debug, Deserialize)]
 struct CollectionResponse<T> {
-    data: Vec<ApiResource<T>>,
+    data: Vec<T>,
+    #[serde(default)]
+    data_updated_at: Option<String>,
+    #[serde(default)]
+    pages: Option<Pages>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Pages {
+    next_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct UserResponse {
-    data: UserData,
+    data: Account,
 }
 
-#[derive(Debug, Deserialize)]
-struct UserData {
-    username: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct SummaryResponse {
-    data: SummaryData,
-}
-
-#[derive(Debug, Deserialize)]
-struct SummaryData {
-    #[serde(default)]
-    lessons: Vec<SummaryBucket>,
-    #[serde(default)]
-    reviews: Vec<SummaryBucket>,
-}
-
-#[derive(Debug, Deserialize)]
-struct SummaryBucket {
-    #[serde(default)]
-    available_at: Option<String>,
-    #[serde(default)]
-    subject_ids: Vec<u64>,
-}
-
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct SubjectData {
     #[serde(default)]
     characters: Option<String>,
     slug: String,
+    #[serde(default)]
+    level: u64,
+    #[serde(default)]
+    lesson_position: u64,
+    #[serde(default)]
+    spaced_repetition_system_id: Option<u64>,
     #[serde(default)]
     meanings: Vec<Meaning>,
     #[serde(default)]
@@ -1336,23 +2201,18 @@ struct SubjectData {
     reading_mnemonic: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct Meaning {
     meaning: String,
     #[serde(default)]
     accepted_answer: bool,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct Reading {
     reading: String,
     #[serde(default)]
     accepted_answer: bool,
-}
-
-#[derive(Debug, Deserialize)]
-struct AssignmentData {
-    subject_id: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1362,13 +2222,16 @@ struct StudyMaterialData {
 }
 
 impl ApiResource<SubjectData> {
-    fn display_name(&self) -> String {
+    /// The Japanese text, which some radicals lack because WaniKani only has an image for them.
+    fn characters(&self) -> Option<&str> {
         self.data
             .characters
-            .as_ref()
+            .as_deref()
             .filter(|characters| !characters.is_empty())
-            .cloned()
-            .unwrap_or_else(|| self.data.slug.clone())
+    }
+
+    fn display_name(&self) -> String {
+        self.characters().unwrap_or(&self.data.slug).to_string()
     }
 
     fn kind_label(&self) -> &str {
@@ -1378,6 +2241,15 @@ impl ApiResource<SubjectData> {
             "vocabulary" => "Vocabulary",
             "kana_vocabulary" => "Kana vocabulary",
             _ => "Subject",
+        }
+    }
+
+    fn kind_color(&self) -> Color {
+        match self.object.as_str() {
+            "radical" => RADICAL_COLOR,
+            "kanji" => KANJI_COLOR,
+            "vocabulary" | "kana_vocabulary" => VOCABULARY_COLOR,
+            _ => Color::DarkGray,
         }
     }
 
@@ -1427,16 +2299,27 @@ impl ApiResource<SubjectData> {
     }
 }
 
-impl SummaryBucket {
-    fn is_available_at(&self, now: DateTime<Utc>) -> bool {
-        let Some(available_at) = self.available_at.as_deref() else {
-            return true;
-        };
-
-        DateTime::parse_from_rfc3339(available_at)
-            .map(|available_at| available_at.with_timezone(&Utc) <= now)
-            .unwrap_or(false)
+/// Converts romaji to hiragana, with "nn" as ん like in Japanese keyboards. Before a vowel or y the
+/// last n starts the next kana, so both "onna" and "onnna" are おんな.
+fn to_hiragana(text: &str) -> String {
+    let is_n = |character: char| matches!(character, 'n' | 'N');
+    let mut converted = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find(is_n) {
+        converted.push_str(&rest[..start]);
+        let run = &rest[start..];
+        let end = run.find(|character| !is_n(character)).unwrap_or(run.len());
+        rest = &run[end..];
+        let starts_kana = rest.starts_with(|character: char| "aiueoyAIUEOY".contains(character));
+        let count = if starts_kana { end - 1 } else { end };
+        converted.extend(std::iter::repeat_n('ん', count.div_ceil(2)));
+        if starts_kana {
+            converted.push('n');
+        }
+        rest = rest.strip_prefix('\'').unwrap_or(rest);
     }
+    converted.push_str(rest);
+    converted.to_hiragana()
 }
 
 fn matches_answer(answer: &str, accepted_answers: &[String]) -> bool {
@@ -1533,44 +2416,6 @@ fn normalize_answer(answer: &str) -> String {
         .collect()
 }
 
-fn collect_available_subject_ids(
-    buckets: &[SummaryBucket],
-    limit: usize,
-    now: DateTime<Utc>,
-) -> Vec<u64> {
-    let mut seen = HashSet::new();
-    let mut ids = Vec::new();
-
-    for bucket in buckets.iter().filter(|bucket| bucket.is_available_at(now)) {
-        for id in &bucket.subject_ids {
-            if seen.insert(*id) {
-                ids.push(*id);
-                if ids.len() == limit {
-                    return ids;
-                }
-            }
-        }
-    }
-
-    ids
-}
-
-fn unique_available_subject_count(buckets: &[SummaryBucket], now: DateTime<Utc>) -> usize {
-    buckets
-        .iter()
-        .filter(|bucket| bucket.is_available_at(now))
-        .flat_map(|bucket| bucket.subject_ids.iter())
-        .collect::<HashSet<_>>()
-        .len()
-}
-
-fn assignment_map(assignments: Vec<ApiResource<AssignmentData>>) -> HashMap<u64, u64> {
-    assignments
-        .into_iter()
-        .map(|assignment| (assignment.data.subject_id, assignment.id))
-        .collect()
-}
-
 fn join_ids(ids: &[u64]) -> String {
     ids.iter()
         .map(|id| id.to_string())
@@ -1611,18 +2456,132 @@ fn delete_stored_token() -> io::Result<()> {
 }
 
 fn token_storage_path() -> io::Result<PathBuf> {
+    storage_path("token")
+}
+
+/// Where to keep the progress of an account that is not in use.
+fn account_path(path: &Path, id: &str) -> PathBuf {
+    let id: String = id
+        .chars()
+        .filter(|character| character.is_ascii_alphanumeric() || *character == '-')
+        .collect();
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    path.with_file_name(format!("{stem}-{id}.json"))
+}
+
+/// Where to keep a file. On Unix it is a hidden file in the home directory.
+fn storage_path(name: &str) -> io::Result<PathBuf> {
     if let Some(appdata) = std::env::var_os("APPDATA") {
-        return Ok(PathBuf::from(appdata).join("wanikani-tui").join("token"));
+        return Ok(PathBuf::from(appdata).join("wanikani-tui").join(name));
     }
 
     if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
-        return Ok(PathBuf::from(home).join(".wanikani-tui-token"));
+        return Ok(PathBuf::from(home).join(format!(".wanikani-tui-{name}")));
     }
 
     Err(io::Error::new(
         io::ErrorKind::NotFound,
-        "could not find APPDATA or HOME for token storage",
+        "could not find APPDATA or HOME for storage",
     ))
+}
+
+fn render_feedback(frame: &mut Frame, area: Rect, feedback: &Feedback, streak: usize) {
+    let (mut title, color) = match (feedback.correct, feedback.typo_accepted) {
+        (true, true) => (
+            "Correct - typo accepted".to_string(),
+            effects::streak_color(streak),
+        ),
+        (true, false) => ("Correct".to_string(), effects::streak_color(streak)),
+        (false, _) => ("Incorrect".to_string(), Color::Red),
+    };
+    if feedback.correct {
+        title.push_str(&format!(" ─ {}", effects::praise(streak)));
+        if streak >= 2 {
+            title.push_str(&format!(" ─ Combo x{streak}"));
+        }
+    }
+    let style = Style::default().fg(color).add_modifier(Modifier::BOLD);
+
+    let keys = match (feedback.correct, feedback.question) {
+        (true, _) => " Enter: continue ",
+        _ if feedback.typed.trim().is_empty() => " Enter: next  d: later ",
+        (false, Question::Reading) => " Enter: next  a: accept  d: later ",
+        (false, Question::Meaning) => " Enter: next  a: accept  s: synonym  d: later ",
+    };
+    let mut block = Block::default()
+        .title(Line::styled(format!(" {title} "), style))
+        .title_bottom(keys)
+        .borders(Borders::ALL);
+    if feedback.correct {
+        block = block
+            .border_type(BorderType::Thick)
+            .border_style(Style::default().fg(color));
+    }
+    let panel = Paragraph::new(feedback_lines(feedback))
+        .wrap(Wrap { trim: true })
+        .block(block);
+    frame.render_widget(panel, area);
+}
+
+fn feedback_lines(feedback: &Feedback) -> Vec<Line<'static>> {
+    vec![
+        Line::from(format!("You typed: {}", feedback.typed)),
+        Line::from(format!("Correct answer: {}", feedback.expected.join(", "))),
+    ]
+}
+
+/// The height of the feedback panel including borders.
+fn feedback_height(feedback: &Feedback, width: u16) -> u16 {
+    let inner_width = usize::from(width.saturating_sub(2)).max(1);
+    let rows: usize = feedback_lines(feedback)
+        .iter()
+        .map(|line| wrapped_rows(line, inner_width))
+        .sum();
+    rows as u16 + 2
+}
+
+/// How many rows a line takes when wrapped at spaces, or within words that are too long.
+fn wrapped_rows(line: &Line, width: usize) -> usize {
+    let text = line.to_string();
+    let mut rows = 1;
+    let mut used = 0;
+    for word in text.split_whitespace() {
+        let word_width = Span::raw(word).width();
+        if used > 0 && used + 1 + word_width <= width {
+            used += 1 + word_width;
+            continue;
+        }
+        rows += usize::from(used > 0) + word_width.saturating_sub(1) / width;
+        used = word_width.saturating_sub(1) % width + 1;
+    }
+    rows
+}
+
+/// Draws a notification in the bottom right corner.
+fn render_notification(frame: &mut Frame, notification: &Notification) {
+    let message = Line::from(notification.message.as_str());
+    let screen = frame.area();
+    let width = (message.width().max(notification.title.len() + 2) as u16 + 4).min(screen.width);
+    let height = NOTIFICATION_HEIGHT.min(screen.height);
+    let area = Rect::new(
+        screen.right() - width,
+        screen.bottom() - height,
+        width,
+        height,
+    );
+
+    let style = Style::default()
+        .fg(SUBJECT_INK)
+        .bg(notification.color)
+        .add_modifier(Modifier::BOLD);
+    let panel = Paragraph::new(message.centered()).style(style).block(
+        Block::default()
+            .title(format!(" {} ", notification.title))
+            .borders(Borders::ALL)
+            .border_type(BorderType::Thick),
+    );
+    frame.render_widget(Clear, area);
+    frame.render_widget(panel, area);
 }
 
 fn stat_card<'a>(title: &'a str, count: usize, hint: &'a str, color: Color) -> Paragraph<'a> {
@@ -1636,7 +2595,11 @@ fn stat_card<'a>(title: &'a str, count: usize, hint: &'a str, color: Color) -> P
         Line::from(hint),
     ])
     .alignment(Alignment::Center)
-    .block(Block::default().borders(Borders::ALL))
+    .block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded),
+    )
 }
 
 fn centered_rect(percent_x: u16, height: u16, area: Rect) -> Rect {
@@ -1693,8 +2656,36 @@ mod tests {
     #[test]
     fn reading_matching_accepts_romaji_after_hiragana_conversion() {
         let accepted = vec!["\u{304c}\u{3063}\u{3053}\u{3046}".to_string()];
-        let typed = "gakkou".to_hiragana();
+        let typed = to_hiragana("gakkou");
         assert!(matches_answer(&typed, &accepted));
+    }
+
+    #[test]
+    fn a_double_n_is_one_kana() {
+        let cases = [
+            ("n", "ん"),
+            ("nn", "ん"),
+            ("NN", "ん"),
+            ("nnnn", "んん"),
+            ("honn", "ほん"),
+            ("hon", "ほん"),
+            ("ほnn", "ほん"),
+            ("sannpo", "さんぽ"),
+            ("sanpo", "さんぽ"),
+            ("onna", "おんな"),
+            ("onnna", "おんな"),
+            ("konnnichiha", "こんにちは"),
+            ("konnichiha", "こんにちは"),
+            ("shinnyuu", "しんにゅう"),
+            ("honya", "ほにゃ"),
+            ("hon'ya", "ほんや"),
+            ("honn'ya", "ほんや"),
+            ("kin'enn", "きんえん"),
+            ("inu", "いぬ"),
+        ];
+        for (typed, expected) in cases {
+            assert_eq!(to_hiragana(typed), expected, "{typed}");
+        }
     }
 
     #[test]
@@ -1708,26 +2699,914 @@ mod tests {
         );
     }
 
-    #[test]
-    fn available_count_ignores_future_summary_buckets() {
-        let now = DateTime::parse_from_rfc3339("2026-06-13T12:00:00.000000Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        let buckets = vec![
-            SummaryBucket {
-                available_at: Some("2026-06-13T11:00:00.000000Z".to_string()),
-                subject_ids: vec![1, 2, 3],
+    fn app_showing(characters: &str, screen: Screen) -> TuiApp {
+        let meaning = |meaning: &str| Meaning {
+            meaning: meaning.to_string(),
+            accepted_answer: true,
+        };
+        let mut app = TuiApp::new(None, Storage::default());
+        app.screen = screen;
+        app.subjects = vec![ApiResource {
+            id: 1,
+            object: "vocabulary".to_string(),
+            data: SubjectData {
+                characters: Some(characters.to_string()),
+                slug: characters.to_string(),
+                level: 1,
+                lesson_position: 0,
+                spaced_repetition_system_id: None,
+                meanings: vec![meaning("Reincarnation")],
+                readings: Vec::new(),
+                meaning_mnemonic: Some("A mnemonic.".to_string()),
+                reading_mnemonic: None,
             },
-            SummaryBucket {
-                available_at: Some("2026-06-13T13:00:00.000000Z".to_string()),
-                subject_ids: vec![4, 5],
-            },
-        ];
+        }];
+        app
+    }
 
-        assert_eq!(unique_available_subject_count(&buckets, now), 3);
+    /// Draws a frame to text, with reversed cells as full or inverted blocks.
+    fn draw(app: &TuiApp, width: u16, height: u16) -> String {
+        let mut terminal =
+            Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| app.render(frame)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let screen = buffer
+            .content
+            .chunks(width.into())
+            .map(|row| {
+                let cells = row.iter().map(|cell| {
+                    match (cell.modifier.contains(Modifier::REVERSED), cell.symbol()) {
+                        (true, " ") => "█",
+                        (true, "▀") => "▄",
+                        (true, "▄") => "▀",
+                        (_, symbol) => symbol,
+                    }
+                });
+                cells.chain(["\n"]).collect::<String>()
+            })
+            .collect::<String>();
+        println!("{width}x{height}\n{screen}");
+        screen
+    }
+
+    /// An app with reviews in the coming days and some history.
+    fn app_with_dashboard() -> TuiApp {
+        let mut app = TuiApp::new(None, Storage::default());
+        app.screen = Screen::Menu;
+        let now = Utc::now();
+        let mut subjects = Vec::new();
+        let mut assignments = Vec::new();
+        for (index, name) in [
+            "作業",
+            "親友",
+            "集める",
+            "落ちる",
+            "入場",
+            "研",
+            "話",
+            "南東",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let id = index as u64 + 1;
+            let object = if name.chars().count() == 1 {
+                "kanji"
+            } else {
+                "vocabulary"
+            };
+            let subject = serde_json::json!({
+                "id": id, "object": object, "data": { "slug": name, "characters": name }
+            });
+            subjects.push(serde_json::from_value(subject).unwrap());
+            let available_at = now + chrono::Duration::hours(id as i64 * id as i64);
+            let assignment = serde_json::json!({
+                "id": id,
+                "data": {
+                    "subject_id": id, "srs_stage": 1, "started_at": now,
+                    "available_at": available_at
+                }
+            });
+            assignments.push(serde_json::from_value(assignment).unwrap());
+        }
+        let mut database = Database::default();
+        database.merge(subjects, None);
+        app.database = Arc::new(database);
+        app.progress.merge(assignments, None);
+
+        let today = Local::now().date_naive();
+        for (ago, count) in [(0, 145), (1, 190), (3, 20), (8, 14)] {
+            let date = today - chrono::Days::new(ago);
+            for index in 0..count {
+                let at = now - chrono::Duration::days(ago as i64);
+                let is_wrong = index % 18 == 0;
+                app.progress
+                    .history
+                    .add_review(index / 18 + 1, !is_wrong, at, date);
+            }
+        }
+        for id in 1..=8 {
+            app.progress.history.add_review(id, false, now, today);
+        }
+        app
+    }
+
+    #[test]
+    fn the_menu_shows_widgets() {
+        let app = app_with_dashboard();
+        for (width, height) in [(80, 24), (120, 40)] {
+            let drawn = draw(&app, width, height);
+            for text in [
+                "q: quit",
+                "Next 24 hours: +4",
+                "Study streak",
+                "Best: 2",
+                "Recent mistakes: 8",
+                "Yesterday: 190",
+                "Previous: 92.86%",
+                "Ready.",
+            ] {
+                assert!(drawn.contains(text), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_menu_fits_any_terminal() {
+        let mut empty = TuiApp::new(None, Storage::default());
+        empty.screen = Screen::Menu;
+        for app in [empty, app_with_dashboard()] {
+            for (width, height) in [(80, 24), (40, 20), (20, 12), (5, 5), (1, 1), (250, 80)] {
+                draw(&app, width, height);
+            }
+        }
+    }
+
+    #[test]
+    fn subjects_are_drawn_as_pixel_art() {
+        for screen in [Screen::ReviewQuiz, Screen::LessonStudy] {
+            for (width, height) in [(80, 24), (120, 50)] {
+                let drawn = draw(&app_showing("輪廻", screen), width, height);
+                assert!(drawn.contains('█'));
+                assert!(drawn.contains("Vocabulary"));
+            }
+        }
+    }
+
+    #[test]
+    fn question_fits_below_detailed_pixel_art_in_a_standard_terminal() {
+        let app = app_showing("輪廻", Screen::ReviewQuiz);
+        let drawn = draw(&app, 80, 24);
+        // The 28-pixel font: 14 rows of ink, padding and borders, then the answer box.
+        let answer_row = drawn.lines().position(|line| line.contains("Meaning"));
+        assert_eq!(answer_row, Some(18));
+        assert!(drawn.contains('█'));
+        assert!(drawn.contains("Esc returns to menu."));
+    }
+
+    #[test]
+    fn subject_background_depends_on_its_kind() {
+        for (object, color) in [
+            ("radical", RADICAL_COLOR),
+            ("kanji", KANJI_COLOR),
+            ("vocabulary", VOCABULARY_COLOR),
+            ("kana_vocabulary", VOCABULARY_COLOR),
+        ] {
+            for (screen, height) in [
+                (Screen::ReviewQuiz, 24),
+                (Screen::LessonStudy, 24),
+                (Screen::ReviewQuiz, 9), // plain text
+            ] {
+                let mut app = app_showing("輪", screen);
+                app.subjects[0].object = object.to_string();
+                let mut terminal =
+                    Terminal::new(ratatui::backend::TestBackend::new(80, height)).unwrap();
+                terminal.draw(|frame| app.render(frame)).unwrap();
+                let buffer = terminal.backend().buffer();
+
+                // The panel is filled from side to side. Its border keeps the terminal's colors.
+                for x in 1..79 {
+                    assert_eq!(buffer[(x, 1)].bg, color, "{object} column {x}");
+                }
+                assert_eq!(buffer[(0, 1)].bg, Color::Reset);
+                assert_eq!(buffer[(40, 0)].bg, Color::Reset);
+                let ink = (2..78).flat_map(|x| (1..3).map(move |y| (x, y)));
+                assert!(
+                    ink.into_iter()
+                        .any(|position| buffer[position].fg == SUBJECT_INK)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn small_terminals_show_subjects_as_text() {
+        let drawn = draw(&app_showing("輪", Screen::ReviewQuiz), 60, 9);
+        assert!(drawn.contains('輪'));
+        assert!(!drawn.contains('█'));
+    }
+
+    #[test]
+    fn feedback_fits_below_pixel_art_in_a_standard_terminal() {
+        let mut app = app_showing("輪廻", Screen::ReviewQuiz);
+        app.feedback = Some(Feedback {
+            shown_at: Instant::now(),
+            previous_streak: 0,
+            correct: false,
+            typo_accepted: false,
+            typed: "wheel".to_string(),
+            expected: vec!["Reincarnation".to_string()],
+            action: FeedbackAction::ContinueQuestion,
+            question: Question::Meaning,
+            is_saved: false,
+        });
+        let drawn = draw(&app, 80, 24);
+        assert!(drawn.contains('█'));
+        assert!(drawn.contains("Correct answer: Reincarnation"));
+        assert!(drawn.contains("a: accept  s: synonym  d: later"));
+        assert!(drawn.contains("Enter: next"));
+    }
+
+    fn answer(app: &mut TuiApp, text: &str) {
+        app.answer_input = text.to_string();
+        app.grade_answer(SessionMode::Reviews);
+    }
+
+    /// Moves the current feedback into the past, as if its animation were over.
+    fn finish_celebration(app: &mut TuiApp) {
+        let feedback = app.feedback.as_mut().unwrap();
+        feedback.shown_at = Instant::now().checked_sub(effects::FLASH).unwrap();
+    }
+
+    #[test]
+    fn streak_counts_correct_answers_in_a_row() {
+        let mut app = app_showing("輪", Screen::ReviewQuiz);
+        for _ in 0..3 {
+            answer(&mut app, "reincarnation");
+        }
+        assert_eq!((app.streak, app.best_streak), (3, 3));
+        answer(&mut app, "wheel");
+        assert_eq!((app.streak, app.best_streak), (0, 3));
+        answer(&mut app, "reincarnation");
+        assert_eq!((app.streak, app.best_streak), (1, 3));
+    }
+
+    #[test]
+    fn accepting_a_wrong_answer_restores_the_streak() {
+        let mut app = app_showing("輪", Screen::ReviewQuiz);
+        for _ in 0..3 {
+            answer(&mut app, "reincarnation");
+        }
+        answer(&mut app, "wheel");
+        app.accept_feedback_answer(false);
+        assert_eq!((app.streak, app.best_streak), (4, 4));
+    }
+
+    #[test]
+    fn correct_answers_are_celebrated_for_a_moment() {
+        let mut app = app_showing("輪廻", Screen::ReviewQuiz);
+        for _ in 0..5 {
+            answer(&mut app, "reincarnation");
+        }
+        assert!(app.is_animating());
+        // Wide characters are followed by a filler cell.
+        let drawn = draw(&app, 80, 24).replace(' ', "");
+        assert!(drawn.contains("絶好調！"));
+        assert!(drawn.contains("Combox5"));
+
+        finish_celebration(&mut app);
+        assert!(!app.is_animating());
+        assert!(draw(&app, 80, 24).replace(' ', "").contains("絶好調！"));
+    }
+
+    #[test]
+    fn wrong_answers_are_not_celebrated() {
+        let mut app = app_showing("輪廻", Screen::ReviewQuiz);
+        answer(&mut app, "wheel");
+        assert!(!app.is_animating());
+        assert!(!draw(&app, 80, 24).contains("Combo"));
+    }
+
+    #[test]
+    fn level_ups_are_shown_for_a_second() {
+        let mut app = app_showing("輪廻", Screen::ReviewQuiz);
+        app.record_srs_change(SrsChange { from: 4, to: 5 }, "輪廻");
+        assert_eq!(app.level_ups, 1);
+        assert!(app.is_animating());
+        for (width, height) in [(80, 24), (30, 10), (10, 2)] {
+            let drawn = draw(&app, width, height);
+            assert_eq!(width >= 30, drawn.contains("LEVEL UP!"));
+        }
+        let drawn = draw(&app, 80, 24);
+        assert!(drawn.contains("Apprentice IV → Guru I"));
+        // It leaves the answer box alone.
+        assert!(drawn.contains("Meaning"));
+
+        app.notification.as_mut().unwrap().shown_at =
+            Instant::now().checked_sub(NOTIFICATION_DURATION).unwrap();
+        assert!(!app.is_animating());
+        assert!(!draw(&app, 80, 24).contains("LEVEL UP!"));
+    }
+
+    #[test]
+    fn items_that_do_not_level_up_are_not_announced() {
+        let mut app = app_showing("輪廻", Screen::ReviewQuiz);
+        app.record_srs_change(SrsChange { from: 5, to: 3 }, "輪廻");
+        app.record_srs_change(SrsChange { from: 1, to: 1 }, "輪廻");
+        assert_eq!(app.level_ups, 0);
+        assert!(app.notification.is_none());
+    }
+
+    /// Serves `responses` (status, extra header, body) in order on a local port, then returns the
+    /// request lines and bodies it got.
+    fn mock_server(
+        responses: Vec<(u16, &'static str, String)>,
+    ) -> (WaniKaniClient, thread::JoinHandle<Vec<String>>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let client = WaniKaniClient::with_base("token".to_string(), base.clone());
+        let server = thread::spawn(move || {
+            let mut requests = Vec::new();
+            for (status, header, body) in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request = String::new();
+                reader.read_line(&mut request).unwrap();
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(value) = line.to_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut content = vec![0; length];
+                reader.read_exact(&mut content).unwrap();
+                requests.push(format!(
+                    "{} {}",
+                    request.trim().trim_end_matches(" HTTP/1.1"),
+                    String::from_utf8(content).unwrap()
+                ));
+                let body = body.replace("BASE", &base);
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\n{header}Connection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+            requests
+        });
+        (client, server)
+    }
+
+    fn assignment_json(id: u64, stage: u64, available_at: &str) -> String {
+        format!(
+            r#"{{"id":4{id},"object":"assignment","data_updated_at":"2026-01-01T00:00:00Z","data":{{
+            "subject_id":{id},"srs_stage":{stage},"unlocked_at":"2020-01-01T00:00:00Z",
+            "started_at":"2020-01-01T00:00:00Z","available_at":"{available_at}","hidden":false}}}}"#
+        )
+    }
+
+    fn review_response() -> String {
+        let assignment = assignment_json(1, 5, "2099-01-01T00:00:00Z");
+        format!(r#"{{"data":{{}},"resources_updated":{{"assignment":{assignment}}}}}"#)
+    }
+
+    fn progress() -> Progress {
+        let mut progress = Progress::default();
+        let account = r#"{"id":"me","username":"someone"}"#;
+        progress.account = serde_json::from_str(account).unwrap();
+        let due = |id| assignment_json(id, 4, "2020-01-02T00:00:00Z");
+        let assignments = [due(1), due(7)].map(|json| serde_json::from_str(&json).unwrap());
+        progress.merge(assignments.into(), Some("2020-01-02T00:00:00Z".to_string()));
+        progress
+    }
+
+    fn subject_json(id: u64) -> String {
+        format!(r#"{{"id":{id},"object":"kanji","data":{{"characters":"輪","slug":"輪"}}}}"#)
+    }
+
+    /// Handles background events until `count` of them have arrived.
+    fn handle_events(app: &mut TuiApp, count: usize) {
+        for _ in 0..count {
+            let event = app.events.recv_timeout(Duration::from_secs(10)).unwrap();
+            app.handle_background_event(event);
+        }
+    }
+
+    fn app_reviewing(client: WaniKaniClient) -> TuiApp {
+        let mut app = app_showing("輪", Screen::ReviewQuiz);
+        app.client = Some(client);
+        app.is_verified = true;
+        app.progress = progress();
+        app
+    }
+
+    #[test]
+    fn reviews_are_saved_in_the_background() {
+        let (client, server) = mock_server(vec![(200, "", review_response())]);
+        let mut app = app_reviewing(client);
+        answer(&mut app, "wheel");
+        app.resolve_review_feedback();
+
+        // The session moves on at once, and does not offer the item again.
+        assert_eq!(app.screen, Screen::Done(SessionMode::Reviews));
+        assert_eq!(app.unsent(), 1);
+        assert_eq!(app.available_count(SessionMode::Reviews), 1);
+
+        handle_events(&mut app, 1);
+        assert_eq!(app.unsent(), 0);
+        assert_eq!(app.level_ups, 0); // it was wrong
+        assert!(app.error.is_none());
+        let requests = server.join().unwrap();
+        assert!(requests[0].starts_with("POST /reviews "));
+        let (_, body) = requests[0].split_once('{').unwrap();
+        let body: serde_json::Value = serde_json::from_str(&format!("{{{body}")).unwrap();
         assert_eq!(
-            collect_available_subject_ids(&buckets, 10, now),
-            vec![1, 2, 3]
+            body,
+            serde_json::json!({ "review": {
+                "subject_id": 1,
+                "incorrect_meaning_answers": 1,
+                "incorrect_reading_answers": 0
+            }})
         );
+    }
+
+    #[test]
+    fn correct_answers_are_saved_at_once_and_only_once() {
+        let (client, server) = mock_server(vec![(200, "", review_response())]);
+        let mut app = app_reviewing(client);
+        answer(&mut app, "reincarnation");
+        assert!(app.feedback.is_some());
+        assert_eq!(app.unsent(), 1);
+
+        // It is saved while the feedback is still showing.
+        handle_events(&mut app, 1);
+        assert_eq!((app.unsent(), app.level_ups), (0, 1));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.screen, Screen::Done(SessionMode::Reviews));
+        assert_eq!(app.unsent(), 0);
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn wrong_answers_are_saved_after_the_chance_to_accept_them() {
+        for (code, wrong) in [(KeyCode::Char('a'), 0), (KeyCode::Enter, 1)] {
+            let (client, server) = mock_server(vec![(200, "", review_response())]);
+            let mut app = app_reviewing(client);
+            answer(&mut app, "wheel");
+            assert_eq!(app.unsent(), 0);
+            app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+            assert_eq!(app.unsent(), 1);
+            handle_events(&mut app, 1);
+            let requests = server.join().unwrap();
+            assert!(requests[0].contains(&format!(r#""incorrect_meaning_answers":{wrong}"#)));
+        }
+    }
+
+    #[test]
+    fn lessons_are_started_as_soon_as_the_last_answer_is_correct() {
+        let started = assignment_json(1, 1, "2099-01-01T00:00:00Z");
+        let (client, server) = mock_server(vec![(200, "", started)]);
+        let mut app = app_reviewing(client);
+        app.screen = Screen::LessonQuiz;
+        let lesson = assignment_json(1, 0, "2020-01-01T00:00:00Z").replace(
+            r#""started_at":"2020-01-01T00:00:00Z""#,
+            r#""started_at":null"#,
+        );
+        app.progress
+            .merge(vec![serde_json::from_str(&lesson).unwrap()], None);
+        assert_eq!(app.available(SessionMode::Lessons), [1]);
+        app.answer_input = "reincarnation".to_string();
+        app.grade_answer(SessionMode::Lessons);
+        assert_eq!(app.unsent(), 1);
+        handle_events(&mut app, 1);
+        app.resolve_lesson_feedback();
+        assert_eq!(app.unsent(), 0);
+        assert!(app.error.is_none());
+        assert!(server.join().unwrap()[0].starts_with("PUT /assignments/41/start"));
+    }
+
+    /// An app reviewing two items with readings, of which the first is shown.
+    fn app_reviewing_two() -> TuiApp {
+        let mut app = app_showing("輪", Screen::ReviewQuiz);
+        app.subjects[0].data.readings = vec![Reading {
+            reading: "りん".to_string(),
+            accepted_answer: true,
+        }];
+        let mut second = app.subjects[0].clone();
+        second.id = 2;
+        app.subjects.push(second);
+        app
+    }
+
+    fn press(app: &mut TuiApp, code: KeyCode) {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    fn subject_ids(app: &TuiApp) -> Vec<u64> {
+        app.subjects.iter().map(|subject| subject.id).collect()
+    }
+
+    #[test]
+    fn wrong_answers_can_be_asked_again_later() {
+        let mut app = app_reviewing_two();
+        app.streak = 3;
+        answer(&mut app, "wheel");
+        press(&mut app, KeyCode::Char('d'));
+
+        // As if it had not been answered, and nothing is saved.
+        assert!(app.feedback.is_none() && app.answer_input.is_empty());
+        assert_eq!(subject_ids(&app), [2, 1]);
+        assert_eq!((app.subject_index, app.question), (0, Question::Meaning));
+        assert_eq!((app.total_answers, app.streak), (0, 3));
+        assert_eq!(app.incorrect_meaning_answers, 0);
+        assert_eq!(app.unsent(), 0);
+    }
+
+    #[test]
+    fn postponed_items_continue_where_they_were() {
+        let mut app = app_reviewing_two();
+        answer(&mut app, "wheel");
+        press(&mut app, KeyCode::Enter);
+        answer(&mut app, "wa");
+        press(&mut app, KeyCode::Char('d'));
+        assert_eq!(subject_ids(&app), [2, 1]);
+        assert_eq!(app.question, Question::Meaning);
+        assert_eq!(app.incorrect_meaning_answers, 0);
+
+        answer(&mut app, "reincarnation");
+        press(&mut app, KeyCode::Enter);
+        answer(&mut app, "rin");
+        press(&mut app, KeyCode::Enter);
+
+        // Only the reading is asked again, and the wrong meaning still counts.
+        assert_eq!((app.subject_index, app.question), (1, Question::Reading));
+        assert_eq!(app.incorrect_meaning_answers, 1);
+        assert_eq!(app.incorrect_reading_answers, 0);
+        answer(&mut app, "rin");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.screen, Screen::Done(SessionMode::Reviews));
+        assert_eq!((app.correct_answers, app.total_answers), (3, 4));
+    }
+
+    #[test]
+    fn only_wrong_answers_can_be_asked_again_later() {
+        let mut app = app_reviewing_two();
+        answer(&mut app, "reincarnation");
+        press(&mut app, KeyCode::Char('d'));
+        assert!(app.feedback.is_some());
+        assert_eq!(subject_ids(&app), [1, 2]);
+
+        // The last item is asked again right away, also if nothing was typed.
+        let mut app = app_showing("輪", Screen::LessonQuiz);
+        app.grade_answer(SessionMode::Lessons);
+        assert!(draw(&app, 80, 24).contains("d: later"));
+        press(&mut app, KeyCode::Char('d'));
+        assert!(app.feedback.is_none());
+        assert_eq!((app.subject_index, app.total_answers), (0, 0));
+        assert_eq!(app.screen, Screen::LessonQuiz);
+    }
+
+    #[test]
+    fn saving_waits_for_the_rate_limit_and_server_errors() {
+        let (client, server) = mock_server(vec![
+            (
+                429,
+                "RateLimit-Reset: 1\r\n",
+                "Rate Limit Exceeded".to_string(),
+            ),
+            (503, "", String::new()),
+            (200, "", review_response()),
+        ]);
+        let mut app = app_reviewing(client);
+        app.submit_current_review();
+        handle_events(&mut app, 1);
+        assert!(app.error.is_none());
+        assert_eq!(app.level_ups, 1);
+        assert_eq!(server.join().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn failing_to_save_is_reported_and_cancels_quitting() {
+        let due = || assignment_json(1, 4, "2020-01-02T00:00:00Z");
+        let (client, server) = mock_server(vec![
+            (422, "", "nope".to_string()),
+            (200, "", due()),
+            (422, "", "nope".to_string()),
+            (200, "", due()),
+        ]);
+        let mut app = app_reviewing(client);
+        app.submit_current_review();
+        app.should_quit = true;
+        assert!(draw(&app, 80, 24).contains("SENDING"));
+        handle_events(&mut app, 1);
+        app.work();
+        handle_events(&mut app, 1);
+        assert!(!app.should_quit);
+        assert!(app.error.as_deref().unwrap().contains("review of 輪"));
+        assert_eq!(app.unsent(), 0);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_second_ctrl_c_quits_without_waiting() {
+        let mut app = app_showing("輪", Screen::ReviewQuiz);
+        app.sending = Some(0);
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        app.handle_key(ctrl_c);
+        assert!(app.should_quit && !app.force_quit);
+        app.handle_key(ctrl_c);
+        assert!(app.force_quit);
+    }
+
+    /// A client of a server that cannot be reached.
+    fn offline_client() -> WaniKaniClient {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        WaniKaniClient::with_base("token".to_string(), base)
+    }
+
+    fn user_response(id: &str) -> String {
+        format!(r#"{{"object":"user","data":{{"id":"{id}","username":"{id}"}}}}"#)
+    }
+
+    fn empty_page() -> String {
+        r#"{"data":[],"data_updated_at":null,"pages":{"next_url":null}}"#.to_string()
+    }
+
+    #[test]
+    fn saved_tokens_work_offline_and_changes_are_sent_later() {
+        let mut app = app_showing("輪", Screen::Login);
+        app.progress = progress();
+        app.database = {
+            let mut database = Database::default();
+            database.merge(vec![serde_json::from_str(&subject_json(7)).unwrap()], None);
+            Arc::new(database)
+        };
+        app.stored_token = Some("token".to_string());
+        app.sign_in(offline_client());
+        assert_eq!(app.screen, Screen::Menu);
+        handle_events(&mut app, 1); // the failed sync
+        assert!(app.is_offline && app.error.is_none());
+        assert!(draw(&app, 80, 24).contains("Offline"));
+
+        // The subject that is not downloaded is left out.
+        press(&mut app, KeyCode::Char('r'));
+        assert_eq!(app.screen, Screen::ReviewQuiz);
+        assert_eq!(subject_ids(&app), [7]);
+        app.submit_current_review();
+        assert_eq!((app.unsent(), app.level_ups), (1, 1));
+        assert_eq!(app.available(SessionMode::Reviews), [1]);
+        app.notification = None;
+        assert!(draw(&app, 80, 24).contains("1 unsent"));
+
+        // It can be closed at once.
+        assert!(!app.is_sending());
+        app.work();
+        assert!(app.sending.is_none() && !app.is_syncing);
+
+        // Later there is a connection, and the sync comes before the change.
+        let review = review_response().replace(r#""subject_id":1"#, r#""subject_id":7"#);
+        let (client, server) = mock_server(vec![
+            (200, "", user_response("me")),
+            (200, "", empty_page()),
+            (200, "", empty_page()),
+            (200, "", empty_page()),
+            (200, "", review),
+        ]);
+        app.client = Some(client);
+        app.retry_at = None;
+        app.work();
+        assert!(app.sending.is_none() && app.is_syncing);
+        handle_events(&mut app, 2); // progress, finished
+        assert!(!app.is_offline);
+        app.work();
+        handle_events(&mut app, 1);
+        assert_eq!((app.unsent(), app.level_ups), (0, 1));
+        assert_eq!(app.available(SessionMode::Reviews), [1]);
+        let requests = server.join().unwrap();
+        let updated = "updated_after=2020-01-02T00:00:00Z";
+        assert_eq!(requests[2].trim(), format!("GET /assignments?{updated}"));
+        assert!(requests[4].starts_with("POST /reviews"));
+    }
+
+    #[test]
+    fn late_changes_are_sent_with_their_time() {
+        let (client, server) = mock_server(vec![(200, "", review_response())]);
+        let mut app = app_reviewing(client);
+        let time = "2021-02-03T04:05:06Z".parse().unwrap();
+        let review = ChangeKind::Review {
+            incorrect_meaning_answers: 0,
+            incorrect_reading_answers: 0,
+        };
+        app.progress.add(1, "輪".to_string(), None, review, time);
+        app.work();
+        handle_events(&mut app, 1);
+        let expected = r#""created_at":"2021-02-03T04:05:06.000000Z""#;
+        assert!(server.join().unwrap()[0].contains(expected));
+    }
+
+    #[test]
+    fn losing_the_connection_keeps_the_change() {
+        let mut app = app_reviewing(offline_client());
+        answer(&mut app, "reincarnation");
+        handle_events(&mut app, 1);
+        assert!(app.is_offline && app.error.is_none());
+        assert_eq!((app.unsent(), app.level_ups), (1, 1));
+        assert!(!app.is_sending());
+    }
+
+    #[test]
+    fn nothing_is_sent_with_a_rejected_token() {
+        let (client, server) = mock_server(vec![(401, "", "Unauthorized".to_string())]);
+        let mut app = app_reviewing(client);
+        answer(&mut app, "reincarnation");
+        handle_events(&mut app, 1);
+        assert!(app.error.as_deref().unwrap().contains("token"));
+        assert_eq!(app.unsent(), 1);
+        app.retry_at = None;
+        app.work();
+        assert!(app.sending.is_none() && !app.is_syncing);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn unsent_changes_stay_with_their_account() {
+        let directory =
+            std::env::temp_dir().join(format!("wanikani-tui-accounts-{}", std::process::id()));
+        let storage = || Storage {
+            progress: Some(directory.join("progress.json")),
+            subjects: None,
+        };
+        let mut app = TuiApp::new(None, storage());
+        app.progress = progress();
+        app.subjects = app_showing("輪", Screen::Menu).subjects;
+        app.submit_current_review();
+        let account =
+            |id: &str| serde_json::from_str(&format!(r#"{{"id":"{id}","username":""}}"#)).unwrap();
+        app.switch_account(account("other"));
+        assert_eq!(app.unsent(), 0);
+        assert!(app.available(SessionMode::Reviews).is_empty());
+        app.saver.take().unwrap().finish();
+
+        let mut app = TuiApp::new(None, storage());
+        assert_eq!(app.account_id().unwrap(), "other");
+        app.switch_account(account("me"));
+        assert_eq!(app.unsent(), 1);
+        assert_eq!(app.available(SessionMode::Reviews), [7]);
+        app.saver.take().unwrap().finish();
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn subjects_are_synced_page_by_page_and_then_incrementally() {
+        let page = |ids: &[u64], next: &str, updated: &str| {
+            let subjects: Vec<String> = ids.iter().map(|id| subject_json(*id)).collect();
+            format!(
+                r#"{{"data":[{}],"data_updated_at":{updated},"pages":{{"next_url":{next}}}}}"#,
+                subjects.join(",")
+            )
+        };
+        let time = r#""2026-01-02T03:04:05.000000Z""#;
+        let (client, server) = mock_server(vec![
+            (200, "", user_response("me")),
+            (200, "", empty_page()),
+            (200, "", empty_page()),
+            (
+                200,
+                "",
+                page(&[1, 2], r#""BASE/subjects?page_after_id=2""#, time),
+            ),
+            (200, "", page(&[3], "null", time)),
+            (200, "", user_response("me")),
+            (200, "", empty_page()),
+            (200, "", empty_page()),
+            (200, "", page(&[], "null", "null")),
+        ]);
+        let directory = std::env::temp_dir().join(format!("wanikani-tui-{}", std::process::id()));
+        let path = directory.join("subjects.json");
+
+        let mut app = app_showing("輪", Screen::Menu);
+        app.client = Some(client.clone());
+        app.progress = progress();
+        app.database_path = Some(path.clone());
+        app.start_sync();
+        handle_events(&mut app, 4); // stored copy, progress, updated copy, finished
+        app.start_sync();
+        handle_events(&mut app, 2); // progress, finished
+        assert_eq!(Database::load(&path).updated_at, app.database.updated_at);
+        fs::remove_dir_all(&directory).unwrap();
+
+        assert!(app.status.is_none(), "{:?}", app.status);
+        assert_eq!(
+            server
+                .join()
+                .unwrap()
+                .iter()
+                .map(|request| request.trim())
+                .filter(|request| request.starts_with("GET /subjects"))
+                .collect::<Vec<_>>(),
+            [
+                "GET /subjects",
+                "GET /subjects?page_after_id=2",
+                "GET /subjects?updated_after=2026-01-02T03:04:05.000000Z",
+            ]
+        );
+
+        // All subjects are stored, so no request is made even though the server is gone.
+        let subjects = app.load_subjects(&client, &[3, 1]).unwrap();
+        assert_eq!(
+            subjects
+                .iter()
+                .map(|subject| subject.id)
+                .collect::<Vec<_>>(),
+            [3, 1]
+        );
+    }
+
+    #[test]
+    fn pages_on_other_servers_are_not_followed() {
+        let page = r#"{"data":[],"pages":{"next_url":"http://127.0.0.1.example/subjects"}}"#;
+        let (client, server) = mock_server(vec![(200, "", page.to_string())]);
+        assert!(client.updated_subjects(None).is_err());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn reviews_start_with_all_items() {
+        let mut app = app_reviewing(WaniKaniClient::new("token".to_string()));
+        let mut database = Database::default();
+        let subject = |id| serde_json::from_str(&subject_json(id)).unwrap();
+        database.merge(vec![subject(1), subject(7)], None);
+        app.database = Arc::new(database);
+        app.screen = Screen::Menu;
+        app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+        assert_eq!(app.screen, Screen::ReviewQuiz);
+        assert_eq!(app.subjects.len(), 2);
+    }
+
+    #[test]
+    fn wrong_readings_can_be_accepted_but_not_added_as_synonyms() {
+        for (screen, mode) in [
+            (Screen::ReviewQuiz, SessionMode::Reviews),
+            (Screen::LessonQuiz, SessionMode::Lessons),
+        ] {
+            let mut app = app_showing("三", screen);
+            app.subjects[0].object = "kanji".to_string();
+            app.subjects[0].data.readings = vec![Reading {
+                reading: "さん".to_string(),
+                accepted_answer: true,
+            }];
+            app.question = Question::Reading;
+            app.answer_input = "sanji".to_string();
+            app.grade_answer(mode);
+            let drawn = draw(&app, 80, 24);
+            assert!(drawn.contains("a: accept"));
+            assert!(!drawn.contains("synonym"));
+
+            app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+            assert!(app.feedback.is_some());
+            app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+            assert!(app.feedback.is_none());
+            assert_eq!((app.correct_answers, app.streak), (1, 1));
+            assert_eq!(app.incorrect_reading_answers, 0);
+            assert_eq!(app.screen, Screen::Done(mode));
+        }
+    }
+
+    #[test]
+    fn a_small_window_shows_a_detailed_kanji_and_all_feedback() {
+        let mut app = app_showing("売", Screen::ReviewQuiz);
+        app.subjects[0].object = "radical".to_string();
+        let drawn = draw(&app, 50, 29);
+        assert!(drawn.contains("Meaning"));
+        assert!(drawn.contains("Esc returns"));
+
+        app.answer_input = "wrong".to_string();
+        app.grade_answer(SessionMode::Reviews);
+        let drawn = draw(&app, 50, 29);
+        assert!(drawn.contains("You typed: wrong"));
+        assert!(drawn.contains("Correct answer: Reincarnation"));
+        assert!(drawn.contains("a: accept"));
+        assert!(drawn.contains("s: synonym  d: later "));
+
+        // Long answers cover the kanji instead of being cut off, and messages stay visible.
+        app.error = Some("Could not save.".to_string());
+        app.feedback.as_mut().unwrap().expected = vec![
+            "a rather long meaning".to_string(),
+            "another long meaning".to_string(),
+            "the last meaning".to_string(),
+        ];
+        let drawn = draw(&app, 50, 29);
+        assert!(drawn.contains("You typed: wrong"));
+        assert!(drawn.contains("last meaning"));
+        assert!(drawn.contains("Could not save."));
     }
 }

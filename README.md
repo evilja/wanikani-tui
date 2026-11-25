@@ -23,22 +23,45 @@ After a successful login, the token is saved locally so you do not need to paste
 
 - Login screen that prompts for a WaniKani API token
 - App-style TUI with framed login, menu, lesson, review, and feedback screens
-- Main menu showing available lesson and review counts
+- Main menu showing available lesson and review counts, a review forecast, your study streak, recent mistakes, today's reviews and your accuracy ([details](#statistics))
 - Lesson sessions with subject meanings, readings, and mnemonics
-- Review sessions that submit results to WaniKani
+- Review sessions with everything available, saving results as soon as you answer and sending them to WaniKani in the background
+- A local copy of all subjects and your progress, so sessions start without downloading anything and work [offline](#offline)
 - Romaji-to-kana conversion in reading prompts while typing
 - Correct answers shown immediately after wrong answers
+- Combos, praise and a progress bar that reward correct answers
+- Notifications when a review moves an item up an SRS stage
+- Kanji, vocabulary and radicals drawn as pixel art on a color for their type, sized to fit the terminal (uses [Kuronuri](assets/kuronuri/README.md))
+
+## Offline
+
+After the first sign-in, which needs a connection to download the subjects and your progress, lessons and reviews work without one. The app schedules the next reviews itself with WaniKani's SRS, keeps what you did in `~/.wanikani-tui-progress.json` (`%APPDATA%\wanikani-tui\progress.json` on Windows), and sends it once there is a connection, which it checks every 30 seconds. The menu shows how many changes are unsent.
+
+- New lessons are unlocked by WaniKani, so they appear after the next connection.
+- WaniKani has the last word. Late reviews are sent with the time you did them, but if it schedules an item later than the app did, the item's next review is held back until WaniKani accepts it.
+- Unsent changes are kept when you log out, and are only sent for the account they were made with.
+- Do not run two copies of the app at once, as they would overwrite each other's progress.
+
+## Statistics
+
+The forecast comes from your assignments, so it includes everything you did on WaniKani's website. Its API does not report past reviews, streaks or mistakes, so the other widgets count what you did in this app, starting with the version that introduced them:
+
+- Study streak: days in a row with at least one review or lesson. Today does not break it until it is over.
+- Reviews today: completed reviews, by date in your time zone.
+- Correct: reviews without a wrong answer in the past 7 days, and in the 7 days before.
+- Recent mistakes: items that had a wrong answer in the past 24 hours.
 
 ## Keys
 
-- `r`: start reviews from the main menu
+- `r`: start all available reviews from the main menu
 - `l`: start lessons from the main menu
 - `t`: log out and remove the saved token
 - `Right` or `n`: next item on the lesson study screen
 - `Left` or `p`: previous item on the lesson study screen
 - `Enter`: submit the current screen/input; on the lesson study screen, start the whole batch quiz
-- `a`: accept an incorrect meaning answer for the current session
+- `a`: accept an incorrect answer for the current session
 - `s`: add an incorrect meaning answer as a synonym and accept it
+- `d`: discard an incorrect answer and ask the item again at the end of the session
 - `Ctrl+U` or `Delete`: clear the token field on the login screen
 - `Esc`: return to the menu or quit from login
-- `Ctrl+C`: quit
+- `Ctrl+C`: quit after sending; press it again to send the rest next time
