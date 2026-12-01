@@ -259,6 +259,8 @@ struct TuiApp {
     lesson_study_index: usize,
     question: Question,
     feedback: Option<Feedback>,
+    /// Asks for another answer without grading, such as the on'yomi when the kun'yomi was typed.
+    answer_hint: Option<String>,
     incorrect_meaning_answers: u32,
     incorrect_reading_answers: u32,
     /// Items to ask again later, by subject.
@@ -325,6 +327,7 @@ impl TuiApp {
             lesson_study_index: 0,
             question: Question::Meaning,
             feedback: None,
+            answer_hint: None,
             incorrect_meaning_answers: 0,
             incorrect_reading_answers: 0,
             postponed: HashMap::new(),
@@ -868,12 +871,19 @@ impl TuiApp {
 
     fn handle_answer_key(&mut self, key: KeyEvent, mode: SessionMode) {
         match key.code {
-            KeyCode::Esc => self.screen = Screen::Menu,
+            KeyCode::Esc => {
+                self.answer_hint = None;
+                self.screen = Screen::Menu;
+            }
             KeyCode::Enter => self.grade_answer(mode),
             KeyCode::Backspace => {
+                self.answer_hint = None;
                 self.answer_input.pop();
             }
-            KeyCode::Char(character) => self.answer_input.push(character),
+            KeyCode::Char(character) => {
+                self.answer_hint = None;
+                self.answer_input.push(character);
+            }
             _ => {}
         }
     }
@@ -1059,6 +1069,14 @@ impl TuiApp {
             Question::Meaning => self.answer_input.trim().to_string(),
             Question::Reading => to_hiragana(self.answer_input.trim()),
         };
+        // Like on WaniKani, the other reading of a kanji is not a mistake.
+        self.answer_hint = match self.question {
+            Question::Meaning => None,
+            Question::Reading => subject.other_reading_hint(&typed),
+        };
+        if self.answer_hint.is_some() {
+            return;
+        }
         let grade = match self.question {
             Question::Meaning => grade_meaning_answer(&typed, &expected),
             Question::Reading => {
@@ -1657,9 +1675,15 @@ impl TuiApp {
             height: ANSWER_HEIGHT.min(area.height),
             ..area
         };
+        let mut block = Block::default().title(title).borders(Borders::ALL);
+        if let Some(hint) = self.answer_hint.as_deref() {
+            block = block.title_bottom(
+                Line::from(format!(" {hint} ")).style(Style::default().fg(Color::LightMagenta)),
+            );
+        }
         let input = Paragraph::new(answer)
             .style(Style::default().fg(Color::Yellow))
-            .block(Block::default().title(title).borders(Borders::ALL));
+            .block(block);
         frame.render_widget(input, area);
     }
 
@@ -2224,6 +2248,9 @@ struct Reading {
     reading: String,
     #[serde(default)]
     accepted_answer: bool,
+    /// For kanji: "onyomi", "kunyomi" or "nanori".
+    #[serde(default, rename = "type")]
+    kind: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2304,6 +2331,41 @@ impl ApiResource<SubjectData> {
         }
     }
 
+    /// A hint asking for the wanted reading when `typed` is another reading of this kanji, such
+    /// as its kun'yomi when the on'yomi is wanted.
+    fn other_reading_hint(&self, typed: &str) -> Option<String> {
+        if self.object != "kanji" || matches_answer(typed, &self.accepted_readings()) {
+            return None;
+        }
+        let normalized = normalize_answer(typed);
+        let other = self.data.readings.iter().find(|reading| {
+            !reading.accepted_answer && normalize_answer(&reading.reading) == normalized
+        })?;
+        let wanted: Vec<&str> = self
+            .data
+            .readings
+            .iter()
+            .filter(|reading| reading.accepted_answer)
+            .filter_map(|reading| reading.kind.as_deref().map(reading_kind_label))
+            .fold(Vec::new(), |mut kinds, kind| {
+                if !kinds.contains(&kind) {
+                    kinds.push(kind);
+                }
+                kinds
+            });
+        let typed_kind = other.kind.as_deref().map(reading_kind_label);
+        Some(match (typed_kind, wanted.as_slice()) {
+            (Some(typed_kind), [_, ..]) => {
+                format!(
+                    "That is the {typed_kind}. Type the {} instead.",
+                    wanted.join(" or ")
+                )
+            }
+            (None, [_, ..]) => format!("Type the {} instead.", wanted.join(" or ")),
+            _ => "That is another reading of this kanji. Type the wanted one.".to_string(),
+        })
+    }
+
     fn has_reading_question(&self) -> bool {
         matches!(self.object.as_str(), "kanji" | "vocabulary")
             && !self.accepted_readings().is_empty()
@@ -2334,6 +2396,16 @@ fn to_hiragana(text: &str) -> String {
     }
     converted.push_str(rest);
     converted.to_hiragana()
+}
+
+/// How a kanji reading type from WaniKani is written.
+fn reading_kind_label(kind: &str) -> &'static str {
+    match kind {
+        "onyomi" => "on'yomi",
+        "kunyomi" => "kun'yomi",
+        "nanori" => "nanori",
+        _ => "other reading",
+    }
 }
 
 fn matches_answer(answer: &str, accepted_answers: &[String]) -> bool {
@@ -3218,6 +3290,7 @@ mod tests {
         app.subjects[0].data.readings = vec![Reading {
             reading: "りん".to_string(),
             accepted_answer: true,
+            kind: None,
         }];
         let mut second = app.subjects[0].clone();
         second.id = 2;
@@ -3576,6 +3649,44 @@ mod tests {
     }
 
     #[test]
+    fn the_other_reading_of_a_kanji_asks_again_without_grading() {
+        for (screen, mode) in [
+            (Screen::ReviewQuiz, SessionMode::Reviews),
+            (Screen::LessonQuiz, SessionMode::Lessons),
+        ] {
+            let mut app = app_showing("人", screen);
+            app.subjects[0].object = "kanji".to_string();
+            let reading = |reading: &str, accepted_answer: bool, kind: &str| Reading {
+                reading: reading.to_string(),
+                accepted_answer,
+                kind: Some(kind.to_string()),
+            };
+            app.subjects[0].data.readings = vec![
+                reading("じん", true, "onyomi"),
+                reading("にん", true, "onyomi"),
+                reading("ひと", false, "kunyomi"),
+            ];
+            app.question = Question::Reading;
+            app.answer_input = "hito".to_string();
+            app.grade_answer(mode);
+            assert!(app.feedback.is_none());
+            assert_eq!((app.total_answers, app.incorrect_reading_answers), (0, 0));
+            assert!(draw(&app, 80, 24).contains("That is the kun'yomi. Type the on'yomi instead."));
+
+            // Typing again clears the hint, and the wanted reading is graded as usual.
+            press(&mut app, KeyCode::Backspace);
+            assert!(app.answer_hint.is_none());
+            app.answer_input = "jin".to_string();
+            app.grade_answer(mode);
+            assert!(
+                app.feedback
+                    .as_ref()
+                    .is_some_and(|feedback| feedback.correct)
+            );
+        }
+    }
+
+    #[test]
     fn wrong_readings_can_be_accepted_but_not_added_as_synonyms() {
         for (screen, mode) in [
             (Screen::ReviewQuiz, SessionMode::Reviews),
@@ -3586,6 +3697,7 @@ mod tests {
             app.subjects[0].data.readings = vec![Reading {
                 reading: "さん".to_string(),
                 accepted_answer: true,
+                kind: None,
             }];
             app.question = Question::Reading;
             app.answer_input = "sanji".to_string();

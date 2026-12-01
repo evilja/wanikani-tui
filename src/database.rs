@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::{ApiResource, SubjectData};
 
 /// Increase this when `SubjectData` gets new fields, so that old copies are downloaded again.
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Database {
