@@ -1,5 +1,5 @@
-//! What was studied on which day. WaniKani's API does not report past reviews, so this only knows
-//! what was done in this app.
+//! What was studied on which day. WaniKani's API does not report past reviews, only when each
+//! subject was last reviewed and lessons were done, so what this app records adds to that.
 
 use std::collections::BTreeMap;
 
@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 /// How long mistakes are kept.
 const RECENT: Duration = Duration::hours(24);
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct History {
     /// By date in the user's time zone.
     days: BTreeMap<NaiveDate, Day>,
@@ -25,7 +25,7 @@ pub struct Day {
     pub lessons: usize,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Mistake {
     subject_id: u64,
     at: DateTime<Utc>,
@@ -52,6 +52,38 @@ impl History {
 
     pub fn add_lesson(&mut self, date: NaiveDate) {
         self.days.entry(date).or_default().lessons += 1;
+    }
+
+    /// Marks a day as studied without knowing how much.
+    pub fn add_activity(&mut self, date: NaiveDate) {
+        self.days.entry(date).or_default();
+    }
+
+    /// Combines two records that may describe the same reviews and lessons, such as those of this
+    /// app and those from WaniKani, so they are not counted twice.
+    pub fn merged(&self, other: &History) -> History {
+        let mut days = self.days.clone();
+        for (date, theirs) in &other.days {
+            let day = days.entry(*date).or_default();
+            if theirs.reviews > day.reviews {
+                day.reviews = theirs.reviews;
+                day.correct = theirs.correct;
+            }
+            day.lessons = day.lessons.max(theirs.lessons);
+        }
+        let mut mistakes: Vec<_> = self
+            .mistakes
+            .iter()
+            .chain(&other.mistakes)
+            .cloned()
+            .collect();
+        mistakes.sort_by_key(|mistake| mistake.at);
+        // Keep each subject's newest mistake.
+        let mut seen = std::collections::HashSet::new();
+        mistakes.reverse();
+        mistakes.retain(|mistake| seen.insert(mistake.subject_id));
+        mistakes.reverse();
+        History { days, mistakes }
     }
 
     pub fn day(&self, date: NaiveDate) -> Day {
@@ -151,6 +183,26 @@ mod tests {
         assert_eq!(history.accuracy(date("2026-02-28")), None);
         let day = history.day(date("2026-03-02"));
         assert_eq!((day.reviews, day.correct), (1, 1));
+    }
+
+    #[test]
+    fn merging_does_not_count_twice() {
+        let mut app = History::default();
+        app.add_review(1, false, time("2026-03-01T10:00:00Z"), date("2026-03-01"));
+        app.add_review(1, true, time("2026-03-01T14:00:00Z"), date("2026-03-01"));
+        app.add_lesson(date("2026-03-01"));
+        let mut wanikani = History::default();
+        wanikani.add_review(1, true, time("2026-03-01T14:00:00Z"), date("2026-03-01"));
+        wanikani.add_review(2, false, time("2026-03-01T12:00:00Z"), date("2026-03-01"));
+        wanikani.add_review(3, true, time("2026-03-01T13:00:00Z"), date("2026-03-01"));
+        wanikani.add_activity(date("2026-02-28"));
+
+        let merged = app.merged(&wanikani);
+        let day = merged.day(date("2026-03-01"));
+        assert_eq!((day.reviews, day.correct, day.lessons), (3, 2, 1));
+        assert!(merged.is_studied(date("2026-02-28")));
+        assert_eq!(merged.streak(date("2026-03-01")), 2);
+        assert_eq!(merged.mistakes(time("2026-03-01T15:00:00Z")), [2, 1]);
     }
 
     #[test]

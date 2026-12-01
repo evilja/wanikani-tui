@@ -77,7 +77,49 @@ pub struct AssignmentData {
     #[serde(default)]
     pub available_at: Option<DateTime<Utc>>,
     #[serde(default)]
+    pub passed_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub burned_at: Option<DateTime<Utc>>,
+    #[serde(default)]
     pub hidden: bool,
+}
+
+/// How an API resource of a review statistic is laid out. It changes when its subject is reviewed.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ReviewStatistic {
+    #[serde(default)]
+    data_updated_at: Option<DateTime<Utc>>,
+    data: ReviewStatisticData,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct ReviewStatisticData {
+    subject_id: u64,
+    #[serde(default)]
+    meaning_correct: u64,
+    #[serde(default)]
+    meaning_incorrect: u64,
+    #[serde(default)]
+    meaning_current_streak: u64,
+    #[serde(default)]
+    reading_incorrect: u64,
+    #[serde(default)]
+    reading_current_streak: u64,
+}
+
+impl ReviewStatistic {
+    /// When the subject was last reviewed, and whether that review had a wrong answer.
+    fn last_review(&self) -> Option<(DateTime<Utc>, bool)> {
+        let data = &self.data;
+        if data.meaning_correct + data.meaning_incorrect == 0 {
+            return None;
+        }
+        // A review ends with a right answer, so a streak of one follows a wrong answer in it.
+        let was_wrong = |incorrect, streak| incorrect > 0 && streak == 1;
+        let is_wrong = was_wrong(data.meaning_incorrect, data.meaning_current_streak)
+            || was_wrong(data.reading_incorrect, data.reading_current_streak);
+        Some((self.data_updated_at?, is_wrong))
+    }
 }
 
 /// How an API resource of a spaced repetition system is laid out.
@@ -209,11 +251,25 @@ pub struct Progress {
     systems: Vec<SrsSystem>,
     changes: VecDeque<Change>,
     next_id: u64,
+    /// What was studied in this app.
     #[serde(default)]
     pub history: History,
+    /// As WaniKani last reported them, by subject.
+    #[serde(default)]
+    statistics: HashMap<u64, ReviewStatistic>,
+    /// When the newest review statistic was updated, as reported by WaniKani.
+    #[serde(default)]
+    pub statistics_updated_at: Option<String>,
+    /// Whether review statistics were ever downloaded. Assignments from before then lack the
+    /// dates that the history uses.
+    #[serde(default)]
+    has_statistics: bool,
     /// The current state of assignments that have changes, by subject.
     #[serde(skip)]
     predicted: HashMap<u64, Assignment>,
+    /// What WaniKani's reports say was studied.
+    #[serde(skip)]
+    reported_history: History,
 }
 
 /// What to do with a change that WaniKani did not accept.
@@ -242,6 +298,7 @@ impl Progress {
             .filter(|progress| progress.version == VERSION);
         if let Some(mut progress) = progress {
             progress.predict();
+            progress.update_reported_history();
             return Ok((progress, None));
         }
         let broken = path.with_extension("broken");
@@ -276,6 +333,60 @@ impl Progress {
         }
         self.updated_at = updated_at.or(self.updated_at.take());
         self.predict();
+        self.update_reported_history();
+    }
+
+    /// When the newest assignment that is known in full was updated.
+    pub fn assignments_updated_at(&self) -> Option<String> {
+        self.updated_at.clone().filter(|_| self.has_statistics)
+    }
+
+    /// Takes over the review statistics that WaniKani reported.
+    pub fn merge_statistics(
+        &mut self,
+        statistics: Vec<ReviewStatistic>,
+        updated_at: Option<String>,
+    ) {
+        for statistic in statistics {
+            let subject_id = statistic.data.subject_id;
+            let known = self.statistics.get(&subject_id);
+            if known.is_none_or(|known| known.data_updated_at <= statistic.data_updated_at) {
+                self.statistics.insert(subject_id, statistic);
+            }
+        }
+        self.statistics_updated_at = updated_at.or(self.statistics_updated_at.take());
+        self.has_statistics = true;
+        self.update_reported_history();
+    }
+
+    /// What was studied, both in this app and as WaniKani reports it.
+    pub fn study_history(&self) -> History {
+        self.history.merged(&self.reported_history)
+    }
+
+    fn update_reported_history(&mut self) {
+        let date = |time: DateTime<Utc>| time.with_timezone(&Local).date_naive();
+        let mut history = History::default();
+        for assignment in self.assignments.values() {
+            let data = &assignment.data;
+            if let Some(started_at) = data.started_at {
+                history.add_lesson(date(started_at));
+            }
+            // These are reviews too, but they may be the last one, which is counted below.
+            for time in [data.passed_at, data.burned_at].into_iter().flatten() {
+                history.add_activity(date(time));
+            }
+        }
+        let mut reviews: Vec<_> = self
+            .statistics
+            .values()
+            .filter_map(|statistic| Some((statistic.data.subject_id, statistic.last_review()?)))
+            .collect();
+        reviews.sort_by_key(|(_, (at, _))| *at);
+        for (subject_id, (at, is_wrong)) in reviews {
+            history.add_review(subject_id, !is_wrong, at, date(at));
+        }
+        self.reported_history = history;
     }
 
     fn merge_one(&mut self, assignment: Assignment) {
@@ -554,6 +665,8 @@ mod tests {
                 unlocked_at: Some(time("2026-01-01T00:00:00Z")),
                 started_at: (stage > 0).then(|| time("2026-01-01T00:00:00Z")),
                 available_at: (stage > 0).then(|| time(available_at)),
+                passed_at: None,
+                burned_at: None,
                 hidden: false,
             },
         }
@@ -687,6 +800,46 @@ mod tests {
         let day = stored.history.day(date);
         assert_eq!((day.reviews, day.correct, day.lessons), (1, 0, 1));
         assert_eq!(stored.history.mistakes(time(NOW)), [1]);
+    }
+
+    fn statistic(subject_id: u64, at: &str, incorrect: u64, streak: u64) -> ReviewStatistic {
+        ReviewStatistic {
+            data_updated_at: Some(time(at)),
+            data: ReviewStatisticData {
+                subject_id,
+                meaning_correct: 5,
+                meaning_incorrect: 0,
+                meaning_current_streak: 5,
+                reading_incorrect: incorrect,
+                reading_current_streak: streak,
+            },
+        }
+    }
+
+    #[test]
+    fn the_history_includes_what_wanikani_reports() {
+        let mut progress = progress(1);
+        let date = |at: &str| time(at).with_timezone(&Local).date_naive();
+        assert_eq!(progress.assignments_updated_at(), None);
+        progress.merge_statistics(
+            vec![
+                statistic(1, NOW, 2, 1),
+                statistic(2, NOW, 2, 3),
+                statistic(3, "2026-02-27T10:00:00Z", 0, 5),
+            ],
+            Some(NOW.to_string()),
+        );
+        assert_eq!(progress.assignments_updated_at(), Some(DUE.to_string()));
+        // Reviewed in this app too.
+        review(&mut progress, 1, NOW);
+
+        let history = progress.study_history();
+        let day = history.day(date(NOW));
+        assert_eq!((day.reviews, day.correct), (2, 1));
+        assert_eq!(history.mistakes(time(NOW)), [1]);
+        assert!(history.is_studied(date("2026-02-27T10:00:00Z")));
+        // The lesson of the assignment.
+        assert_eq!(history.day(date("2026-01-01T00:00:00Z")).lessons, 1);
     }
 
     #[test]

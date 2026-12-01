@@ -34,7 +34,7 @@ use wana_kana::ConvertJapanese;
 
 use background::{Download, Event as BackgroundEvent, Failure, Job, Saver};
 use database::Database;
-use progress::{Account, Assignment, ChangeKind, Progress, Rejection, SrsSystem};
+use progress::{Account, Assignment, ChangeKind, Progress, Rejection, ReviewStatistic, SrsSystem};
 use widgets::{Dashboard, Forecast, Mistake};
 
 const API_BASE: &str = "https://api.wanikani.com/v2";
@@ -516,6 +516,8 @@ impl TuiApp {
         self.progress.set_systems(download.systems);
         self.progress
             .merge(download.assignments, download.updated_at);
+        self.progress
+            .merge_statistics(download.statistics, download.statistics_updated_at);
         self.save_progress();
     }
 
@@ -658,7 +660,8 @@ impl TuiApp {
             client,
             database: self.database.clone(),
             database_path: self.database_path.clone(),
-            updated_at: self.progress.updated_at.clone(),
+            updated_at: self.progress.assignments_updated_at(),
+            statistics_updated_at: self.progress.statistics_updated_at.clone(),
         };
         background::spawn_sync(sync, self.event_sender.clone());
     }
@@ -1452,11 +1455,12 @@ impl TuiApp {
         self.render_status_panel(frame, chunks[3], fallback);
     }
 
-    fn dashboard(&self) -> Dashboard<'_> {
+    fn dashboard(&self) -> Dashboard {
         let now = Local::now();
         let utc = now.with_timezone(&Utc);
         let upcoming = self.progress.upcoming_reviews(&self.database, utc);
-        let mistakes = self.progress.history.mistakes(utc).into_iter();
+        let history = self.progress.study_history();
+        let mistakes = history.mistakes(utc).into_iter();
         let mistakes = mistakes
             .filter_map(|id| self.database.subject(id))
             .map(|subject| Mistake {
@@ -1467,8 +1471,8 @@ impl TuiApp {
             today: now.date_naive(),
             reviews: self.available_count(SessionMode::Reviews),
             forecast: Forecast::new(&upcoming, now),
-            history: &self.progress.history,
             mistakes: mistakes.collect(),
+            history,
         }
     }
 
@@ -1882,6 +1886,13 @@ impl WaniKaniClient {
         updated_after: Option<&str>,
     ) -> AppResult<(Vec<Assignment>, Option<String>)> {
         self.updated("assignments", updated_after)
+    }
+
+    fn updated_statistics(
+        &self,
+        updated_after: Option<&str>,
+    ) -> AppResult<(Vec<ReviewStatistic>, Option<String>)> {
+        self.updated("review_statistics", updated_after)
     }
 
     fn srs_systems(&self) -> AppResult<Vec<SrsSystem>> {
@@ -2299,8 +2310,9 @@ impl ApiResource<SubjectData> {
     }
 }
 
-/// Converts romaji to hiragana, with "nn" as ん like in Japanese keyboards. Before a vowel or y the
-/// last n starts the next kana, so both "onna" and "onnna" are おんな.
+/// Converts romaji to hiragana, with "nn" as ん like in Japanese keyboards. Before a vowel the last
+/// n starts the next kana, so both "onna" and "onnna" are おんな. Before y "nn" is always ん, so
+/// "shinnyuu" is しんゆう and "konnnyaku" is こんにゃく.
 fn to_hiragana(text: &str) -> String {
     let is_n = |character: char| matches!(character, 'n' | 'N');
     let mut converted = String::new();
@@ -2310,7 +2322,9 @@ fn to_hiragana(text: &str) -> String {
         let run = &rest[start..];
         let end = run.find(|character| !is_n(character)).unwrap_or(run.len());
         rest = &run[end..];
-        let starts_kana = rest.starts_with(|character: char| "aiueoyAIUEOY".contains(character));
+        let before_vowel = rest.starts_with(|character: char| "aiueoAIUEO".contains(character));
+        let before_y = rest.starts_with(['y', 'Y']);
+        let starts_kana = before_vowel || (before_y && end % 2 == 1);
         let count = if starts_kana { end - 1 } else { end };
         converted.extend(std::iter::repeat_n('ん', count.div_ceil(2)));
         if starts_kana {
@@ -2676,7 +2690,11 @@ mod tests {
             ("onnna", "おんな"),
             ("konnnichiha", "こんにちは"),
             ("konnichiha", "こんにちは"),
-            ("shinnyuu", "しんにゅう"),
+            ("shinnyuu", "しんゆう"),
+            ("shin'yuu", "しんゆう"),
+            ("shinnnyuu", "しんにゅう"),
+            ("konnnyaku", "こんにゃく"),
+            ("honnya", "ほんや"),
             ("honya", "ほにゃ"),
             ("hon'ya", "ほんや"),
             ("honn'ya", "ほんや"),
@@ -3085,6 +3103,7 @@ mod tests {
         let due = |id| assignment_json(id, 4, "2020-01-02T00:00:00Z");
         let assignments = [due(1), due(7)].map(|json| serde_json::from_str(&json).unwrap());
         progress.merge(assignments.into(), Some("2020-01-02T00:00:00Z".to_string()));
+        progress.merge_statistics(Vec::new(), None);
         progress
     }
 
@@ -3379,6 +3398,7 @@ mod tests {
             (200, "", empty_page()),
             (200, "", empty_page()),
             (200, "", empty_page()),
+            (200, "", empty_page()),
             (200, "", review),
         ]);
         app.client = Some(client);
@@ -3394,7 +3414,8 @@ mod tests {
         let requests = server.join().unwrap();
         let updated = "updated_after=2020-01-02T00:00:00Z";
         assert_eq!(requests[2].trim(), format!("GET /assignments?{updated}"));
-        assert!(requests[4].starts_with("POST /reviews"));
+        assert_eq!(requests[3].trim(), "GET /review_statistics");
+        assert!(requests[5].starts_with("POST /reviews"));
     }
 
     #[test]
@@ -3479,6 +3500,7 @@ mod tests {
             (200, "", user_response("me")),
             (200, "", empty_page()),
             (200, "", empty_page()),
+            (200, "", empty_page()),
             (
                 200,
                 "",
@@ -3486,6 +3508,7 @@ mod tests {
             ),
             (200, "", page(&[3], "null", time)),
             (200, "", user_response("me")),
+            (200, "", empty_page()),
             (200, "", empty_page()),
             (200, "", empty_page()),
             (200, "", page(&[], "null", "null")),

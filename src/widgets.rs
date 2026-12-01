@@ -66,17 +66,17 @@ pub struct Mistake {
 }
 
 /// What the cards show.
-pub struct Dashboard<'a> {
+pub struct Dashboard {
     pub today: NaiveDate,
     /// How many reviews are available now.
     pub reviews: usize,
     pub forecast: Forecast,
-    pub history: &'a History,
+    pub history: History,
     /// From newest to oldest.
     pub mistakes: Vec<Mistake>,
 }
 
-impl Dashboard<'_> {
+impl Dashboard {
     /// Draws the cards in two rows, or only the first if there is no room for both.
     pub fn render(&self, frame: &mut Frame, area: Rect) {
         let has_bottom = area.height >= 2 * MIN_HEIGHT;
