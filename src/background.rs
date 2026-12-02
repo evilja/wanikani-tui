@@ -40,6 +40,8 @@ pub enum Event {
     },
     /// Why the progress could not be stored.
     NotStored(String),
+    /// Why the command of a button failed.
+    ButtonFailed(String),
 }
 
 pub struct Download {

@@ -1,4 +1,5 @@
 mod background;
+mod buttons;
 mod database;
 mod effects;
 mod history;
@@ -33,6 +34,7 @@ use serde::{Deserialize, Serialize};
 use wana_kana::ConvertJapanese;
 
 use background::{Download, Event as BackgroundEvent, Failure, Job, Saver};
+use buttons::Button;
 use database::Database;
 use progress::{Account, Assignment, ChangeKind, Progress, Rejection, ReviewStatistic, SrsSystem};
 use widgets::{Dashboard, Forecast, Mistake};
@@ -267,6 +269,8 @@ fn srs_stage_color(stage: u64) -> Color {
 struct Storage {
     progress: Option<PathBuf>,
     subjects: Option<PathBuf>,
+    /// The folder with the `*.conf` files of buttons.
+    buttons: Option<PathBuf>,
 }
 
 impl Storage {
@@ -274,6 +278,7 @@ impl Storage {
         Self {
             progress: storage_path("progress.json").ok(),
             subjects: storage_path("subjects.json").ok(),
+            buttons: buttons::config_dir(),
         }
     }
 }
@@ -329,6 +334,8 @@ struct TuiApp {
     should_quit: bool,
     /// Quit without waiting for changes to be sent.
     force_quit: bool,
+    /// Run a command with the subject that is shown.
+    buttons: Vec<Button>,
 }
 
 impl TuiApp {
@@ -348,6 +355,17 @@ impl TuiApp {
             // Not saved later either, as that would replace what could not be read.
             Some(Err(err)) => error = Some(format!("Could not read the stored progress: {err}")),
             None => {}
+        }
+        let mut buttons = Vec::new();
+        if let Some(dir) = storage.buttons.as_deref() {
+            let problems;
+            (buttons, problems) = buttons::load(dir);
+            if !problems.is_empty() && error.is_none() {
+                error = Some(format!(
+                    "Some buttons were skipped: {}",
+                    problems.join("; ")
+                ));
+            }
         }
         let status = stored_token
             .as_ref()
@@ -394,6 +412,7 @@ impl TuiApp {
             event_sender,
             should_quit: false,
             force_quit: false,
+            buttons,
         }
     }
 
@@ -499,6 +518,7 @@ impl TuiApp {
                 self.error = Some(format!("Could not store the progress: {message}"));
                 self.should_quit = false;
             }
+            BackgroundEvent::ButtonFailed(message) => self.error = Some(message),
         }
     }
 
@@ -730,6 +750,10 @@ impl TuiApp {
         if self.should_quit {
             return;
         }
+        // Keys that cannot be typed into an answer work at any time.
+        if self.press_button(key, false) {
+            return;
+        }
 
         match self.screen {
             Screen::Login => self.handle_login_key(key),
@@ -885,7 +909,9 @@ impl TuiApp {
                 self.feedback = None;
                 self.screen = Screen::LessonQuiz;
             }
-            _ => {}
+            _ => {
+                self.press_button(key, true);
+            }
         }
     }
 
@@ -917,7 +943,9 @@ impl TuiApp {
                 KeyCode::Char('a') => self.accept_feedback_answer(false),
                 KeyCode::Char('s') => self.accept_feedback_answer(true),
                 KeyCode::Char('d') => self.ask_again_later(),
-                _ => {}
+                _ => {
+                    self.press_button(key, true);
+                }
             }
             return;
         }
@@ -932,7 +960,9 @@ impl TuiApp {
                 KeyCode::Char('a') => self.accept_feedback_answer(false),
                 KeyCode::Char('s') => self.accept_feedback_answer(true),
                 KeyCode::Char('d') => self.ask_again_later(),
-                _ => {}
+                _ => {
+                    self.press_button(key, true);
+                }
             }
             return;
         }
@@ -947,7 +977,9 @@ impl TuiApp {
                 KeyCode::Char('a') => self.accept_feedback_answer(false),
                 KeyCode::Char('s') => self.accept_feedback_answer(true),
                 KeyCode::Char('d') => self.ask_again_later(),
-                _ => {}
+                _ => {
+                    self.press_button(key, true);
+                }
             }
             return;
         }
@@ -1522,6 +1554,40 @@ impl TuiApp {
             }
             None => "That is the kanji's reading. Type the vocabulary reading instead.".to_string(),
         })
+    }
+
+    /// Runs the command of the button for `key`, if there is one, with the subject that is shown.
+    /// Keys that would be typed into an answer are only handled if `is_typing_free`.
+    fn press_button(&mut self, key: KeyEvent, is_typing_free: bool) -> bool {
+        let button = self
+            .buttons
+            .iter()
+            .find(|button| button.key.matches(&key) && button.key.is_typed() == is_typing_free);
+        let Some(button) = button else {
+            return false;
+        };
+        let subject = match self.screen {
+            Screen::LessonStudy => self.subjects.get(self.lesson_study_index),
+            Screen::LessonQuiz | Screen::ReviewQuiz | Screen::ExtraStudyQuiz => {
+                self.current_subject()
+            }
+            _ => None,
+        };
+        let Some(subject) = subject else {
+            return false;
+        };
+        let word = subject
+            .characters()
+            .unwrap_or(&subject.data.slug)
+            .to_string();
+        match buttons::run(button, &word, self.event_sender.clone()) {
+            Ok(()) => {
+                self.error = None;
+                self.status = Some(format!("{}: ran with {word}.", button.key));
+            }
+            Err(err) => self.error = Some(format!("{} could not run sh: {err}", button.key)),
+        }
+        true
     }
 
     fn current_subject(&self) -> Option<&ApiResource<SubjectData>> {
@@ -3871,6 +3937,7 @@ mod tests {
         let storage = || Storage {
             progress: Some(directory.join("progress.json")),
             subjects: None,
+            buttons: None,
         };
         let mut app = TuiApp::new(None, storage());
         app.progress = progress();
@@ -4017,6 +4084,49 @@ mod tests {
                     .is_some_and(|feedback| feedback.correct)
             );
         }
+    }
+
+    #[test]
+    fn buttons_run_with_the_word_unless_it_is_being_typed() {
+        let dir = std::env::temp_dir().join(format!("wkt-app-buttons-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("words");
+        let conf = format!(
+            "button = alt+j\nsh = echo \"$1\" >> '{0}'\nbutton = j\nsh = echo \"plain $1\" >> '{0}'",
+            out.display()
+        );
+        fs::write(dir.join("look-up.conf"), conf).unwrap();
+        let storage = Storage {
+            buttons: Some(dir.clone()),
+            ..Storage::default()
+        };
+        let mut app = TuiApp::new(None, storage);
+        assert_eq!(app.buttons.len(), 2);
+        let subjects = app_showing("足", Screen::ReviewQuiz).subjects;
+        app.subjects = subjects;
+        app.screen = Screen::ReviewQuiz;
+
+        // On the menu there is no word.
+        app.screen = Screen::Menu;
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::ALT));
+        app.screen = Screen::ReviewQuiz;
+        // While typing, only keys that cannot be typed are buttons.
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::ALT));
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.answer_input, "j");
+        assert_eq!(app.status.as_deref(), Some("Alt+j: ran with 足."));
+        app.grade_answer(SessionMode::Reviews);
+        press(&mut app, KeyCode::Char('j'));
+
+        let expected = "足\nplain 足\n";
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut words = String::new();
+        while words != expected && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+            words = fs::read_to_string(&out).unwrap_or_default();
+        }
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(words, expected);
     }
 
     #[test]

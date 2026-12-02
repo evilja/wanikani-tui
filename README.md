@@ -26,6 +26,7 @@ After a successful login, the token is saved locally so you do not need to paste
 - Main menu showing available lesson and review counts, a review forecast, your study streak, recent mistakes, today's reviews and your accuracy ([details](#statistics))
 - Lesson sessions with subject meanings, readings, and mnemonics
 - Review sessions with everything available, saving results as soon as you answer and sending them to WaniKani in the background
+- [Buttons](#buttons) that run your own shell commands with the word that is shown
 - [Extra study](#extra-study) to practice recent lessons, recent mistakes or burned items without changing their SRS stages
 - A local copy of all subjects and your progress, so sessions start without downloading anything and work [offline](#offline)
 - Romaji-to-kana conversion in reading prompts while typing
@@ -52,6 +53,26 @@ Press `e` in the main menu, then choose what to practice:
 3. Burned items.
 
 A session has up to 50 of them, in random order. Nothing is sent to WaniKani, except meanings you add as synonyms with `s`. A wrong answer asks the item again at the end of the session.
+
+## Buttons
+
+Buttons run a shell command with the kanji, vocabulary or radical that is shown, such as to look it up or save it to a list. Put them in `*.conf` files in `~/.config/wkt` (or `$XDG_CONFIG_HOME/wkt`):
+
+```ini
+# Look the word up on Jisho.
+button = alt+j
+sh = open "https://jisho.org/search/$1"
+
+button = F5
+sh = echo "$1" >> ~/words.txt
+```
+
+- `button` starts a button, and `sh` is the command it runs. A file can have several buttons, and lines starting with `#` are skipped.
+- The command runs as `sh -c '<sh>' wkt <word>`, so the word is `$1`. Radicals without characters use their name. It needs `sh`, so on Windows only with something like Git Bash on the `PATH`.
+- Keys are a character, `F1` to `F12`, or either with `ctrl+` or `alt+` in front, such as `alt+j` or `ctrl+alt+k`.
+- Keys with `ctrl+` or `alt+`, and `F1` to `F12`, work while the item is shown, even while typing an answer. Plain characters would be typed, so they work only on the lesson pages and after answering, and never in place of the app's own keys. Some terminals send `ctrl+h`, `ctrl+i`, `ctrl+j` and `ctrl+m` as other keys, so `alt+` is safer.
+- What the command prints is hidden, so it does not cover the app. If it fails, the last line it wrote to stderr is shown.
+- Buttons are read when the app starts. Problems in the files are shown on the login screen.
 
 ## Statistics
 
