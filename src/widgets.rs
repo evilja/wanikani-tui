@@ -1,11 +1,10 @@
 //! The cards on the main menu.
 
+use crate::ui::{
+    Alignment, Block, BorderType, Borders, Color, Constraint, Frame, Layout, Line, Modifier,
+    Paragraph, Rect, Span, Style,
+};
 use chrono::{DateTime, Days, Duration, NaiveDate, TimeZone, Utc};
-use ratatui::Frame;
-use ratatui::layout::{Alignment, Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 
 use crate::SUBJECT_INK;
 use crate::history::History;
@@ -143,7 +142,7 @@ impl Dashboard {
                     format!("{added:>6}"),
                     Style::default()
                         .fg(Color::Green)
-                        .add_modifier(Modifier::BOLD),
+                        .add_modifier(Modifier::Bold),
                 ),
                 Span::styled(format!("{total:>6}"), Style::default().fg(Color::Gray)),
             ])
@@ -165,7 +164,7 @@ impl Dashboard {
             let style = match (ago, is_studied) {
                 (0, _) => Style::default()
                     .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD),
+                    .add_modifier(Modifier::Bold),
                 _ => Style::default().fg(Color::Gray),
             };
             let label = self.day_label(date);
@@ -267,14 +266,14 @@ impl Dashboard {
     }
 }
 
-fn card() -> Block<'static> {
+fn card() -> Block {
     Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
 }
 
 fn bold() -> Style {
-    Style::default().add_modifier(Modifier::BOLD)
+    Style::default().add_modifier(Modifier::Bold)
 }
 
 /// Draws lines in the middle of a card.
@@ -297,7 +296,7 @@ fn percentage(share: Option<f64>) -> String {
 }
 
 /// A bar made of backgrounds, which leave no gaps between cells.
-fn gauge(share: f64, width: usize) -> Line<'static> {
+fn gauge(share: f64, width: usize) -> Line {
     let filled = (share * width as f64).round() as usize;
     let cells = (0..width).map(|index| {
         let color = if index < filled {
@@ -311,7 +310,7 @@ fn gauge(share: f64, width: usize) -> Line<'static> {
 }
 
 /// Lays out mistakes in at most `rows` lines, ending with how many did not fit.
-fn tiles(mistakes: &[Mistake], width: usize, rows: usize) -> Vec<Line<'static>> {
+fn tiles(mistakes: &[Mistake], width: usize, rows: usize) -> Vec<Line> {
     let tile = |mistake: &Mistake| {
         let style = bold().fg(SUBJECT_INK).bg(mistake.color);
         Span::styled(format!(" {} ", mistake.name), style)
@@ -396,7 +395,7 @@ mod tests {
     fn gauges_fill_their_width() {
         for (share, filled) in [(0.0, 0), (0.5, 5), (1.0, 10)] {
             let gauge = gauge(share, 10);
-            let is_filled = |span: &&Span| span.style.bg != Some(EMPTY_COLOR);
+            let is_filled = |span: &&Span| span.style.bg != EMPTY_COLOR;
             assert_eq!(gauge.width(), 10);
             assert_eq!(gauge.spans.iter().filter(is_filled).count(), filled);
         }

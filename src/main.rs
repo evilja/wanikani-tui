@@ -1,17 +1,23 @@
 mod background;
 mod buttons;
+mod curses;
 mod database;
 mod effects;
 mod history;
+mod keys;
 mod pixel;
 mod progress;
+// From neocrystal, as it is.
+#[allow(clippy::all)]
+mod tui_ir;
+mod ui;
 mod widgets;
 
 use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
 use std::fs;
-use std::io::{self, Stdout};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -19,24 +25,19 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local, SecondsFormat, Utc};
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use crossterm::execute;
-use crossterm::terminal::{
-    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
-};
-use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
-use ratatui::{Frame, Terminal};
 use serde::{Deserialize, Serialize};
 use wana_kana::ConvertJapanese;
 
 use background::{Download, Event as BackgroundEvent, Failure, Job, Saver};
 use buttons::Button;
+use curses::Terminal;
 use database::Database;
+use keys::{KeyCode, KeyEvent, KeyModifiers};
 use progress::{Account, Assignment, ChangeKind, Progress, Rejection, ReviewStatistic, SrsSystem};
+use ui::{
+    Alignment, Block, BorderType, Borders, Clear, Color, Constraint, Direction, Frame, Layout,
+    Line, Modifier, Paragraph, Rect, Span, Style,
+};
 use widgets::{Dashboard, Forecast, Mistake};
 
 const API_BASE: &str = "https://api.wanikani.com/v2";
@@ -77,23 +78,8 @@ const VOCABULARY_COLOR: Color = Color::Indexed(91); // #8700af
 type AppResult<T> = Result<T, Box<dyn Error>>;
 
 fn main() -> AppResult<()> {
-    let terminal = init_terminal()?;
-    let result = TuiApp::new(load_stored_token(), Storage::for_user()).run(terminal);
-    restore_terminal()?;
-    result
-}
-
-fn init_terminal() -> AppResult<Terminal<CrosstermBackend<Stdout>>> {
-    enable_raw_mode()?;
-    execute!(io::stdout(), EnterAlternateScreen)?;
-    let backend = CrosstermBackend::new(io::stdout());
-    Ok(Terminal::new(backend)?)
-}
-
-fn restore_terminal() -> AppResult<()> {
-    disable_raw_mode()?;
-    execute!(io::stdout(), LeaveAlternateScreen)?;
-    Ok(())
+    let mut terminal = Terminal::start();
+    TuiApp::new(load_stored_token(), Storage::for_user()).run(&mut terminal)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -416,13 +402,16 @@ impl TuiApp {
         }
     }
 
-    fn run(mut self, mut terminal: Terminal<CrosstermBackend<Stdout>>) -> AppResult<()> {
+    fn run(mut self, terminal: &mut Terminal) -> AppResult<()> {
         loop {
             while let Ok(event) = self.events.try_recv() {
                 self.handle_background_event(event);
             }
             self.work();
-            terminal.draw(|frame| self.render(frame))?;
+            let (width, height) = terminal.size();
+            let mut frame = Frame::new(width, height);
+            self.render(&mut frame);
+            terminal.draw(frame);
             if self.force_quit || (self.should_quit && !self.is_sending()) {
                 if let Some(saver) = self.saver {
                     saver.finish();
@@ -436,12 +425,9 @@ impl TuiApp {
             } else {
                 IDLE_FRAME
             };
-            if event::poll(frame)? {
-                match event::read()? {
-                    Event::Key(key) if key.kind == KeyEventKind::Press => self.handle_key(key),
-                    Event::Paste(text) => self.handle_paste(text),
-                    _ => {}
-                }
+            // Pasted text comes as keys.
+            if let Some(key) = terminal.read_key(frame) {
+                self.handle_key(key);
             }
         }
     }
@@ -765,30 +751,6 @@ impl TuiApp {
             Screen::ExtraStudy => self.handle_extra_study_key(key),
             Screen::ExtraStudyQuiz => self.handle_extra_study_quiz_key(key),
             Screen::Done(_) => self.handle_done_key(key),
-        }
-    }
-
-    fn handle_paste(&mut self, text: String) {
-        match self.screen {
-            Screen::Login => {
-                self.token_input.push_str(text.trim());
-                self.error = None;
-            }
-            Screen::Limit(_) => {
-                self.limit_input.push_str(
-                    &text
-                        .chars()
-                        .filter(char::is_ascii_digit)
-                        .collect::<String>(),
-                );
-                self.error = None;
-            }
-            Screen::LessonQuiz | Screen::ReviewQuiz | Screen::ExtraStudyQuiz
-                if self.feedback.is_none() =>
-            {
-                self.answer_input.push_str(text.trim());
-            }
-            _ => {}
         }
     }
 
@@ -1639,7 +1601,7 @@ impl TuiApp {
         let help = Paragraph::new(
             "Paste an API v2 token with permissions for user info, subjects, assignments, study materials, starting assignments, and creating reviews. A successful login is saved until you log out.",
         )
-        .wrap(Wrap { trim: true })
+        .wrap()
         .block(Block::default().borders(Borders::LEFT | Borders::RIGHT));
         frame.render_widget(help, chunks[1]);
 
@@ -1680,7 +1642,7 @@ impl TuiApp {
         let header = Paragraph::new(Line::from(vec![
             Span::styled(
                 "WaniKani TUI",
-                Style::default().add_modifier(Modifier::BOLD),
+                Style::default().add_modifier(Modifier::Bold),
             ),
             Span::raw("  "),
             Span::styled(username, Style::default().fg(Color::Cyan)),
@@ -1825,7 +1787,7 @@ impl TuiApp {
                 ),
                 Span::styled(
                     format!("{:<16}", kind.label()),
-                    Style::default().add_modifier(Modifier::BOLD),
+                    Style::default().add_modifier(Modifier::Bold),
                 ),
                 Span::styled(
                     format!("{:>5}", self.extra_study(kind).len()),
@@ -1874,11 +1836,11 @@ impl TuiApp {
 
         let mut lines = vec![
             Line::from(vec![
-                Span::styled("Meanings: ", Style::default().add_modifier(Modifier::BOLD)),
+                Span::styled("Meanings: ", Style::default().add_modifier(Modifier::Bold)),
                 Span::raw(subject.accepted_meanings().join(", ")),
             ]),
             Line::from(vec![
-                Span::styled("Readings: ", Style::default().add_modifier(Modifier::BOLD)),
+                Span::styled("Readings: ", Style::default().add_modifier(Modifier::Bold)),
                 Span::raw(optional_join(subject.accepted_readings())),
             ]),
             Line::from(""),
@@ -1887,7 +1849,7 @@ impl TuiApp {
         if let Some(mnemonic) = subject.data.meaning_mnemonic.as_deref() {
             lines.push(Line::styled(
                 "Meaning mnemonic",
-                Style::default().add_modifier(Modifier::BOLD),
+                Style::default().add_modifier(Modifier::Bold),
             ));
             lines.push(Line::from(strip_html(mnemonic)));
             lines.push(Line::from(""));
@@ -1895,13 +1857,13 @@ impl TuiApp {
         if let Some(mnemonic) = subject.data.reading_mnemonic.as_deref() {
             lines.push(Line::styled(
                 "Reading mnemonic",
-                Style::default().add_modifier(Modifier::BOLD),
+                Style::default().add_modifier(Modifier::Bold),
             ));
             lines.push(Line::from(strip_html(mnemonic)));
         }
 
         let body = Paragraph::new(lines)
-            .wrap(Wrap { trim: true })
+            .wrap()
             .block(Block::default().title("Lesson").borders(Borders::ALL));
         frame.render_widget(body, chunks[1]);
 
@@ -2001,7 +1963,7 @@ impl TuiApp {
         frame.render_widget(Clear, area);
         let title = format!("{} complete", mode.label_title());
         let mut lines = vec![
-            Line::styled(title, Style::default().add_modifier(Modifier::BOLD)),
+            Line::styled(title, Style::default().add_modifier(Modifier::Bold)),
             Line::from(""),
             Line::from(format!(
                 "Answers: {}/{} correct ({}%)",
@@ -2043,7 +2005,7 @@ impl TuiApp {
         index: usize,
         width: u16,
         max_height: u16,
-    ) -> (Paragraph<'static>, u16) {
+    ) -> (Paragraph, u16) {
         let progress = format!(
             " {} {}/{} ",
             mode.singular_title(),
@@ -2062,7 +2024,7 @@ impl TuiApp {
                 format!("─ Combo x{} ", self.streak),
                 Style::default()
                     .fg(effects::streak_color(self.streak))
-                    .add_modifier(Modifier::BOLD),
+                    .add_modifier(Modifier::Bold),
             ));
         }
         let bar_width = f64::from(width) * self.progress();
@@ -2084,7 +2046,7 @@ impl TuiApp {
             Some(lines) => lines,
             None => vec![Line::styled(
                 subject.display_name(),
-                Style::default().add_modifier(Modifier::BOLD),
+                Style::default().add_modifier(Modifier::Bold),
             )],
         };
 
@@ -2112,7 +2074,7 @@ impl TuiApp {
                     .title(title)
                     .title_bottom(progress_bar)
                     .borders(Borders::TOP | Borders::BOTTOM)
-                    .border_style(Style::reset()),
+                    .plain_border(),
             );
         (header, height)
     }
@@ -2153,7 +2115,7 @@ impl TuiApp {
         };
         let status = Paragraph::new(message)
             .style(Style::default().fg(color))
-            .wrap(Wrap { trim: true })
+            .wrap()
             .block(Block::default().borders(borders));
         frame.render_widget(status, area);
     }
@@ -2913,7 +2875,7 @@ fn render_feedback(frame: &mut Frame, area: Rect, feedback: &Feedback, streak: u
             title.push_str(&format!(" ─ Combo x{streak}"));
         }
     }
-    let style = Style::default().fg(color).add_modifier(Modifier::BOLD);
+    let style = Style::default().fg(color).add_modifier(Modifier::Bold);
 
     let keys = match (feedback.correct, feedback.question) {
         (true, _) => " Enter: continue ",
@@ -2930,13 +2892,11 @@ fn render_feedback(frame: &mut Frame, area: Rect, feedback: &Feedback, streak: u
             .border_type(BorderType::Thick)
             .border_style(Style::default().fg(color));
     }
-    let panel = Paragraph::new(feedback_lines(feedback))
-        .wrap(Wrap { trim: true })
-        .block(block);
+    let panel = Paragraph::new(feedback_lines(feedback)).wrap().block(block);
     frame.render_widget(panel, area);
 }
 
-fn feedback_lines(feedback: &Feedback) -> Vec<Line<'static>> {
+fn feedback_lines(feedback: &Feedback) -> Vec<Line> {
     vec![
         Line::from(format!("You typed: {}", feedback.typed)),
         Line::from(format!("Correct answer: {}", feedback.expected.join(", "))),
@@ -2986,7 +2946,7 @@ fn render_notification(frame: &mut Frame, notification: &Notification) {
     let style = Style::default()
         .fg(SUBJECT_INK)
         .bg(notification.color)
-        .add_modifier(Modifier::BOLD);
+        .add_modifier(Modifier::Bold);
     let panel = Paragraph::new(message.centered()).style(style).block(
         Block::default()
             .title(format!(" {} ", notification.title))
@@ -2997,13 +2957,13 @@ fn render_notification(frame: &mut Frame, notification: &Notification) {
     frame.render_widget(panel, area);
 }
 
-fn stat_card<'a>(title: &'a str, count: usize, hint: &'a str, color: Color) -> Paragraph<'a> {
+fn stat_card(title: &str, count: usize, hint: &str, color: Color) -> Paragraph {
     Paragraph::new(vec![
-        Line::styled(title, Style::default().add_modifier(Modifier::BOLD)),
+        Line::styled(title, Style::default().add_modifier(Modifier::Bold)),
         Line::from(""),
         Line::styled(
             count.to_string(),
-            Style::default().fg(color).add_modifier(Modifier::BOLD),
+            Style::default().fg(color).add_modifier(Modifier::Bold),
         ),
         Line::from(hint),
     ])
@@ -3166,27 +3126,16 @@ mod tests {
         app
     }
 
+    /// Draws the app with tui_ir into a grid of text.
+    fn draw_grid(app: &TuiApp, width: u16, height: u16) -> ui::Grid {
+        let mut frame = Frame::new(width, height);
+        app.render(&mut frame);
+        ui::Grid::draw(frame)
+    }
+
     /// Draws a frame to text, with reversed cells as full or inverted blocks.
     fn draw(app: &TuiApp, width: u16, height: u16) -> String {
-        let mut terminal =
-            Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
-        terminal.draw(|frame| app.render(frame)).unwrap();
-        let buffer = terminal.backend().buffer();
-        let screen = buffer
-            .content
-            .chunks(width.into())
-            .map(|row| {
-                let cells = row.iter().map(|cell| {
-                    match (cell.modifier.contains(Modifier::REVERSED), cell.symbol()) {
-                        (true, " ") => "█",
-                        (true, "▀") => "▄",
-                        (true, "▄") => "▀",
-                        (_, symbol) => symbol,
-                    }
-                });
-                cells.chain(["\n"]).collect::<String>()
-            })
-            .collect::<String>();
+        let screen = draw_grid(app, width, height).text();
         println!("{width}x{height}\n{screen}");
         screen
     }
@@ -3321,22 +3270,18 @@ mod tests {
             ] {
                 let mut app = app_showing("輪", screen);
                 app.subjects[0].object = object.to_string();
-                let mut terminal =
-                    Terminal::new(ratatui::backend::TestBackend::new(80, height)).unwrap();
-                terminal.draw(|frame| app.render(frame)).unwrap();
-                let buffer = terminal.backend().buffer();
+                let grid = draw_grid(&app, 80, height);
 
                 // The panel is filled from side to side. Its border keeps the terminal's colors.
+                let color = Color::Indexed(color.index().unwrap());
                 for x in 1..79 {
-                    assert_eq!(buffer[(x, 1)].bg, color, "{object} column {x}");
+                    assert_eq!(grid.style(x, 1).bg, color, "{object} column {x}");
                 }
-                assert_eq!(buffer[(0, 1)].bg, Color::Reset);
-                assert_eq!(buffer[(40, 0)].bg, Color::Reset);
-                let ink = (2..78).flat_map(|x| (1..3).map(move |y| (x, y)));
-                assert!(
-                    ink.into_iter()
-                        .any(|position| buffer[position].fg == SUBJECT_INK)
-                );
+                assert_eq!(grid.style(0, 1).bg, Color::Reset);
+                assert_eq!(grid.style(40, 0).bg, Color::Reset);
+                let ink = Color::Indexed(SUBJECT_INK.index().unwrap());
+                let mut cells = (2..78).flat_map(|x| (1..3).map(move |y| (x, y)));
+                assert!(cells.any(|(x, y)| grid.style(x, y).fg == ink));
             }
         }
     }
@@ -4118,12 +4063,15 @@ mod tests {
         app.grade_answer(SessionMode::Reviews);
         press(&mut app, KeyCode::Char('j'));
 
-        let expected = "足\nplain 足\n";
+        // The commands run at the same time, so either may write first.
+        let expected = ["plain 足", "足"];
         let deadline = Instant::now() + Duration::from_secs(5);
-        let mut words = String::new();
+        let mut words = Vec::new();
         while words != expected && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(10));
-            words = fs::read_to_string(&out).unwrap_or_default();
+            let written = fs::read_to_string(&out).unwrap_or_default();
+            words = written.lines().map(str::to_string).collect();
+            words.sort();
         }
         fs::remove_dir_all(&dir).unwrap();
         assert_eq!(words, expected);

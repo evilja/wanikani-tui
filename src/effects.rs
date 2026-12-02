@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use ratatui::style::Color;
+use crate::ui::Color;
 
 /// How long the background of the subject flashes.
 pub const FLASH: Duration = Duration::from_millis(250);

@@ -4,9 +4,11 @@ A terminal WaniKani client for lessons and reviews.
 
 ## Run
 
-```powershell
+```sh
 cargo run
 ```
+
+The app draws with [tui_ir](https://github.com/evilja/neocrystal/blob/main/src/modules/tui_ir.rs) on ncurses, which needs the ncursesw library (on Debian and Ubuntu, `libncurses-dev`). On Windows it uses PDCurses, which is built along with the app. ncurses learns what the terminal can do from terminfo, so the app also works on terminals like fbterm and the Linux console, where colors fall back to the 8 or 16 the terminal has. Build with `--features dev` to log tui_ir's instructions to `/home/myisha/tui_instructions.log`, as in neocrystal.
 
 The app asks for a WaniKani API v2 token on startup. The token needs permissions to:
 

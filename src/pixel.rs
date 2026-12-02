@@ -6,8 +6,7 @@
 //! fill their cell, so in the largest font strokes are snapped to whole cells where possible. Smaller
 //! fonts have no room for that, so their pixels are drawn as they are.
 
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
+use crate::ui::{Color, Line, Modifier, Span, Style};
 
 /// The file format is described in `tools/bake-font`.
 static FONT_50: Font = Font(include_bytes!("../assets/kuronuri/kuronuri-20.bin"));
@@ -132,7 +131,7 @@ pub fn radical(slug: &str) -> Option<String> {
 ///
 /// All returned lines have the same width. Returns `None` if the text does not fit at all or
 /// contains a character the fonts lack, so the caller can show plain text instead.
-pub fn render(text: &str, max_width: usize, max_height: usize) -> Option<Vec<Line<'static>>> {
+pub fn render(text: &str, max_width: usize, max_height: usize) -> Option<Vec<Line>> {
     if text.is_empty() {
         return None;
     }
@@ -281,10 +280,10 @@ impl Cell {
     fn symbol(self) -> (char, Style) {
         match self {
             Cell::Blank => (' ', Style::default()),
-            Cell::Full => (' ', Style::default().add_modifier(Modifier::REVERSED)),
+            Cell::Full => (' ', Style::default().add_modifier(Modifier::Reversed)),
             Cell::Upper => ('▀', Style::default().fg(BLOCK_INK)),
             Cell::Lower => ('▄', Style::default().fg(BLOCK_INK)),
-            Cell::UpperJoined => ('▄', Style::default().add_modifier(Modifier::REVERSED)),
+            Cell::UpperJoined => ('▄', Style::default().add_modifier(Modifier::Reversed)),
         }
     }
 }
@@ -423,7 +422,7 @@ fn fill_strokes(
     }
 }
 
-fn styled_line(cells: &[Cell]) -> Line<'static> {
+fn styled_line(cells: &[Cell]) -> Line {
     Line::from_iter(cells.chunk_by(|left, right| left == right).map(|run| {
         let (symbol, style) = run[0].symbol();
         Span::styled(symbol.to_string().repeat(run.len()), style)

@@ -16,7 +16,7 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc::Sender;
 use std::thread;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crate::keys::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::background::Event;
 
@@ -36,7 +36,7 @@ pub struct Key {
 impl Key {
     fn parse(text: &str) -> Result<Key, String> {
         let mut key = Key {
-            code: KeyCode::Null,
+            code: KeyCode::F(0),
             ctrl: false,
             alt: false,
         };

@@ -1,0 +1,237 @@
+//! The terminal, through ncurses. It runs tui_ir's instructions and reads keys.
+//!
+//! ncurses learns what the terminal can do from terminfo, such as fbterm's own color codes.
+//! Colors are given as the 256-color palette and reduced on terminals with fewer.
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use pancurses::{Input, Window};
+
+use crate::keys::{self, KeyCode, KeyEvent, KeyModifiers};
+use crate::tui_ir::{ColorIntegerSize, Execute};
+use crate::ui::{Frame, Style};
+
+/// ncurses keeps color pairs in attributes, which have room for 256 of them.
+const MAX_PAIRS: i16 = 255;
+
+/// How long to wait after Esc for the key that it may be Alt with.
+const ESCAPE_DELAY: &str = "25";
+
+pub struct Terminal {
+    window: Window,
+    /// The number of colors, or 0 without colors.
+    colors: i32,
+    max_pairs: i16,
+    /// Color pairs by foreground and background, with -1 for the terminal's own color.
+    pairs: HashMap<(i16, i16), i16>,
+}
+
+impl Terminal {
+    pub fn start() -> Self {
+        if std::env::var_os("ESCDELAY").is_none() {
+            // SAFETY: nothing else runs yet that could read the environment at the same time.
+            unsafe { std::env::set_var("ESCDELAY", ESCAPE_DELAY) };
+        }
+        let window = pancurses::initscr();
+        pancurses::raw();
+        pancurses::noecho();
+        pancurses::curs_set(0);
+        window.keypad(true);
+        let mut colors = 0;
+        if pancurses::has_colors() {
+            pancurses::start_color();
+            pancurses::use_default_colors();
+            colors = pancurses::COLORS();
+        }
+        let max_pairs = (pancurses::COLOR_PAIRS() - 1).clamp(0, MAX_PAIRS.into()) as i16;
+        Self {
+            window,
+            colors,
+            max_pairs,
+            pairs: HashMap::new(),
+        }
+    }
+
+    pub fn size(&self) -> (u16, u16) {
+        let (height, width) = self.window.get_max_yx();
+        (width.max(0) as u16, height.max(0) as u16)
+    }
+
+    /// Replaces what is shown with `frame`. ncurses sends only what changed.
+    pub fn draw(&mut self, frame: Frame) {
+        self.window.erase();
+        frame.draw::<Terminal, Terminal>(self);
+    }
+
+    /// Waits up to `timeout` for a key.
+    pub fn read_key(&mut self, timeout: Duration) -> Option<KeyEvent> {
+        self.window
+            .timeout(timeout.as_millis().min(i32::MAX as u128) as i32);
+        let key = |code| Some(KeyEvent::new(code, KeyModifiers::NONE));
+        match self.window.getch()? {
+            // Alt sends Esc before the key.
+            Input::Character('\x1b') => {
+                self.window.timeout(0);
+                match self.window.getch() {
+                    Some(Input::Character(character)) if character != '\x1b' => {
+                        let mut event = keys::from_character(character);
+                        event.modifiers = event.modifiers | KeyModifiers::ALT;
+                        Some(event)
+                    }
+                    _ => key(KeyCode::Esc),
+                }
+            }
+            Input::Character(character) => Some(keys::from_character(character)),
+            Input::KeyEnter => key(KeyCode::Enter),
+            Input::KeyBackspace => key(KeyCode::Backspace),
+            Input::KeyDC => key(KeyCode::Delete),
+            Input::KeyLeft => key(KeyCode::Left),
+            Input::KeyRight => key(KeyCode::Right),
+            Input::KeyUp => key(KeyCode::Up),
+            Input::KeyDown => key(KeyCode::Down),
+            input => function_key(input).and_then(|number| key(KeyCode::F(number))),
+        }
+    }
+
+    /// The color pair for a style's colors, made when it is first needed.
+    fn pair(&mut self, style: Style) -> i16 {
+        if self.colors == 0 {
+            return 0;
+        }
+        let color =
+            |color: crate::ui::Color| color.index().map_or(-1, |index| reduce(index, self.colors));
+        let colors = (color(style.fg), color(style.bg));
+        if colors == (-1, -1) {
+            return 0;
+        }
+        if let Some(pair) = self.pairs.get(&colors) {
+            return *pair;
+        }
+        if self.pairs.len() >= self.max_pairs as usize {
+            // Pairs are defined again for the next frames.
+            self.pairs.clear();
+        }
+        let pair = self.pairs.len() as i16 + 1;
+        pancurses::init_pair(pair, colors.0, colors.1);
+        self.pairs.insert(colors, pair);
+        pair
+    }
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        pancurses::endwin();
+    }
+}
+
+impl Execute<Terminal> for Terminal {
+    fn cursor(x: usize, y: usize, terminal: &mut Terminal) {
+        terminal.window.mv(y as i32, x as i32);
+    }
+
+    fn blob(ptr: *const u8, len: usize, color: ColorIntegerSize, terminal: &mut Terminal) {
+        // SAFETY: tui_ir hands over the bytes of a string it was given.
+        let text = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(ptr, len)) };
+        let style = Style::decode(color);
+        let mut attributes = pancurses::COLOR_PAIR(terminal.pair(style) as _);
+        if style.bold {
+            attributes |= pancurses::A_BOLD;
+        }
+        if style.reversed {
+            attributes |= pancurses::A_REVERSE;
+        }
+        terminal.window.attrset(attributes);
+        terminal.window.addstr(text);
+        terminal.window.attrset(pancurses::A_NORMAL);
+    }
+
+    fn flush(terminal: &mut Terminal) {
+        terminal.window.refresh();
+    }
+}
+
+fn function_key(input: Input) -> Option<u8> {
+    Some(match input {
+        Input::KeyF1 => 1,
+        Input::KeyF2 => 2,
+        Input::KeyF3 => 3,
+        Input::KeyF4 => 4,
+        Input::KeyF5 => 5,
+        Input::KeyF6 => 6,
+        Input::KeyF7 => 7,
+        Input::KeyF8 => 8,
+        Input::KeyF9 => 9,
+        Input::KeyF10 => 10,
+        Input::KeyF11 => 11,
+        Input::KeyF12 => 12,
+        _ => return None,
+    })
+}
+
+/// The closest of the terminal's `colors` to a color of the 256-color palette.
+fn reduce(index: u8, colors: i32) -> i16 {
+    if i32::from(index) < colors {
+        return index.into();
+    }
+    let basic = colors.clamp(8, 16) as usize;
+    let (red, green, blue) = rgb(index);
+    let distance = |candidate: usize| {
+        let (r, g, b) = rgb(candidate as u8);
+        let difference = |a: u8, b: u8| (i32::from(a) - i32::from(b)).pow(2);
+        difference(red, r) + difference(green, g) + difference(blue, b)
+    };
+    (0..basic)
+        .min_by_key(|candidate| distance(*candidate))
+        .unwrap_or(7) as i16
+}
+
+/// The usual colors of xterm's palette.
+fn rgb(index: u8) -> (u8, u8, u8) {
+    const BASIC: [(u8, u8, u8); 16] = [
+        (0, 0, 0),
+        (205, 0, 0),
+        (0, 205, 0),
+        (205, 205, 0),
+        (0, 0, 238),
+        (205, 0, 205),
+        (0, 205, 205),
+        (229, 229, 229),
+        (127, 127, 127),
+        (255, 0, 0),
+        (0, 255, 0),
+        (255, 255, 0),
+        (92, 92, 255),
+        (255, 0, 255),
+        (0, 255, 255),
+        (255, 255, 255),
+    ];
+    match index {
+        0..=15 => BASIC[usize::from(index)],
+        16..=231 => {
+            let level = |value: u8| if value == 0 { 0 } else { 55 + value * 40 };
+            let cube = index - 16;
+            (level(cube / 36), level(cube / 6 % 6), level(cube % 6))
+        }
+        _ => {
+            let gray = 8 + (index - 232) * 10;
+            (gray, gray, gray)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn colors_are_reduced_to_what_the_terminal_has() {
+        // The kanji pink, the vocabulary purple and the radical blue on the Linux console.
+        assert_eq!(reduce(161, 8), 1);
+        assert_eq!(reduce(91, 8), 5);
+        assert_eq!(reduce(25, 8), 4);
+        assert_eq!(reduce(231, 16), 15);
+        assert_eq!(reduce(13, 8), 5);
+        assert_eq!(reduce(161, 256), 161);
+    }
+}
