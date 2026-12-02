@@ -26,6 +26,7 @@ After a successful login, the token is saved locally so you do not need to paste
 - Main menu showing available lesson and review counts, a review forecast, your study streak, recent mistakes, today's reviews and your accuracy ([details](#statistics))
 - Lesson sessions with subject meanings, readings, and mnemonics
 - Review sessions with everything available, saving results as soon as you answer and sending them to WaniKani in the background
+- [Extra study](#extra-study) to practice recent lessons, recent mistakes or burned items without changing their SRS stages
 - A local copy of all subjects and your progress, so sessions start without downloading anything and work [offline](#offline)
 - Romaji-to-kana conversion in reading prompts while typing
 - Correct answers shown immediately after wrong answers
@@ -42,6 +43,16 @@ After the first sign-in, which needs a connection to download the subjects and y
 - Unsent changes are kept when you log out, and are only sent for the account they were made with.
 - Do not run two copies of the app at once, as they would overwrite each other's progress.
 
+## Extra study
+
+Press `e` in the main menu, then choose what to practice:
+
+1. Recent lessons: items you learned in the past 7 days.
+2. Recent mistakes: the same items as the menu's recent mistakes.
+3. Burned items.
+
+A session has up to 50 of them, in random order. Nothing is sent to WaniKani, except meanings you add as synonyms with `s`. A wrong answer asks the item again at the end of the session.
+
 ## Statistics
 
 The forecast comes from your assignments, so it includes everything you did on WaniKani's website. Its API does not report past reviews, streaks or mistakes, so the other widgets count what you did in this app, starting with the version that introduced them:
@@ -55,6 +66,7 @@ The forecast comes from your assignments, so it includes everything you did on W
 
 - `r`: start all available reviews from the main menu
 - `l`: start lessons from the main menu
+- `e`: open extra study from the main menu, then `1`, `2` or `3` to choose what to practice
 - `t`: log out and remove the saved token
 - `Right` or `n`: next item on the lesson study screen
 - `Left` or `p`: previous item on the lesson study screen

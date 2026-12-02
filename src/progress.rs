@@ -468,6 +468,36 @@ impl Progress {
         ids
     }
 
+    /// The subjects that were learned after `since`, starting with the latest.
+    pub fn recent_lessons(
+        &self,
+        database: &Database,
+        since: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Vec<u64> {
+        let mut learned: Vec<_> = self
+            .current()
+            .filter(|item| !item.hidden)
+            .filter_map(|item| Some((item.started_at?, item.subject_id)))
+            .filter(|(started_at, _)| *started_at > since)
+            .filter(|(_, id)| self.is_accessible(*id, database, now))
+            .collect();
+        learned.sort_by(|left, right| right.cmp(left));
+        learned.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// The subjects that were burned.
+    pub fn burned(&self, database: &Database, now: DateTime<Utc>) -> Vec<u64> {
+        let mut ids: Vec<_> = self
+            .current()
+            .filter(|item| !item.hidden && item.srs_stage >= BURNING_STAGE)
+            .map(|item| item.subject_id)
+            .filter(|id| self.is_accessible(*id, database, now))
+            .collect();
+        ids.sort();
+        ids
+    }
+
     pub fn changes(&self) -> &VecDeque<Change> {
         &self.changes
     }
@@ -756,6 +786,35 @@ mod tests {
         progress.add(1, String::new(), None, ChangeKind::StartLesson, time(NOW));
         assert!(lessons(&progress).is_empty());
         assert_eq!(reviews(&progress, "2026-03-01T14:00:00Z"), [1]);
+    }
+
+    #[test]
+    fn extra_study_finds_recent_lessons_and_burned_items() {
+        let mut progress = Progress::default();
+        let mut burned = assignment(2, 9, DUE, DUE);
+        burned.data.available_at = None;
+        let mut hidden = assignment(3, 9, DUE, DUE);
+        hidden.data.hidden = true;
+        progress.merge(
+            vec![
+                assignment(1, 0, DUE, DUE),
+                burned,
+                hidden,
+                assignment(4, 1, DUE, DUE),
+            ],
+            None,
+        );
+        let database = Database::default();
+        let recent = |progress: &Progress| {
+            progress.recent_lessons(&database, time("2026-02-28T10:40:00Z"), time(NOW))
+        };
+        assert!(recent(&progress).is_empty());
+        progress.add(1, String::new(), None, ChangeKind::StartLesson, time(NOW));
+        assert_eq!(recent(&progress), [1]);
+        let since_new_year =
+            progress.recent_lessons(&database, time("2025-12-31T00:00:00Z"), time(NOW));
+        assert_eq!(since_new_year, [1, 4, 2]);
+        assert_eq!(progress.burned(&database, time(NOW)), [2]);
     }
 
     #[test]

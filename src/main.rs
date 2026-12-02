@@ -49,6 +49,11 @@ const NOTIFICATION_DURATION: Duration = Duration::from_secs(1);
 const NOTIFICATION_HEIGHT: u16 = 3;
 const BURNED_STAGE: u64 = 9;
 
+/// How many items an extra study session has at most.
+const EXTRA_STUDY_SIZE: usize = 50;
+/// How long ago lessons count as recent in extra study.
+const RECENT_LESSONS: chrono::Duration = chrono::Duration::days(7);
+
 /// How long to wait before trying to reach WaniKani again.
 const RECONNECT_DELAY: Duration = Duration::from_secs(30);
 /// How often to download what changed elsewhere.
@@ -97,6 +102,9 @@ enum Screen {
     LessonStudy,
     LessonQuiz,
     ReviewQuiz,
+    /// Choosing what to practice.
+    ExtraStudy,
+    ExtraStudyQuiz,
     Done(SessionMode),
 }
 
@@ -104,6 +112,48 @@ enum Screen {
 enum SessionMode {
     Lessons,
     Reviews,
+    /// Practice that does not change SRS stages.
+    ExtraStudy,
+}
+
+/// What can be practiced in extra study.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExtraStudy {
+    RecentLessons,
+    RecentMistakes,
+    Burned,
+}
+
+impl ExtraStudy {
+    const ALL: [ExtraStudy; 3] = [
+        ExtraStudy::RecentLessons,
+        ExtraStudy::RecentMistakes,
+        ExtraStudy::Burned,
+    ];
+
+    fn key(self) -> char {
+        match self {
+            ExtraStudy::RecentLessons => '1',
+            ExtraStudy::RecentMistakes => '2',
+            ExtraStudy::Burned => '3',
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            ExtraStudy::RecentLessons => "Recent lessons",
+            ExtraStudy::RecentMistakes => "Recent mistakes",
+            ExtraStudy::Burned => "Burned items",
+        }
+    }
+
+    fn description(self) -> &'static str {
+        match self {
+            ExtraStudy::RecentLessons => "past 7 days",
+            ExtraStudy::RecentMistakes => "past 24 hours",
+            ExtraStudy::Burned => "at random",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -404,6 +454,8 @@ impl TuiApp {
             Screen::LessonStudy => self.render_lesson_study(frame),
             Screen::LessonQuiz => self.render_quiz(frame, SessionMode::Lessons),
             Screen::ReviewQuiz => self.render_quiz(frame, SessionMode::Reviews),
+            Screen::ExtraStudy => self.render_extra_study(frame),
+            Screen::ExtraStudyQuiz => self.render_quiz(frame, SessionMode::ExtraStudy),
             Screen::Done(mode) => self.render_done(frame, mode),
         }
         if self.should_quit && self.is_sending() {
@@ -594,7 +646,7 @@ impl TuiApp {
 
         let is_studying = matches!(
             self.screen,
-            Screen::LessonStudy | Screen::LessonQuiz | Screen::ReviewQuiz
+            Screen::LessonStudy | Screen::LessonQuiz | Screen::ReviewQuiz | Screen::ExtraStudyQuiz
         );
         let is_due = self
             .synced_at
@@ -686,6 +738,8 @@ impl TuiApp {
             Screen::LessonStudy => self.handle_lesson_study_key(key),
             Screen::LessonQuiz => self.handle_lesson_quiz_key(key),
             Screen::ReviewQuiz => self.handle_review_quiz_key(key),
+            Screen::ExtraStudy => self.handle_extra_study_key(key),
+            Screen::ExtraStudyQuiz => self.handle_extra_study_quiz_key(key),
             Screen::Done(_) => self.handle_done_key(key),
         }
     }
@@ -705,7 +759,9 @@ impl TuiApp {
                 );
                 self.error = None;
             }
-            Screen::LessonQuiz | Screen::ReviewQuiz if self.feedback.is_none() => {
+            Screen::LessonQuiz | Screen::ReviewQuiz | Screen::ExtraStudyQuiz
+                if self.feedback.is_none() =>
+            {
                 self.answer_input.push_str(text.trim());
             }
             _ => {}
@@ -768,6 +824,29 @@ impl TuiApp {
             }
             KeyCode::Char('r') => self.start_all_reviews(),
             KeyCode::Char('l') => self.open_limit_prompt(SessionMode::Lessons),
+            KeyCode::Char('e') => {
+                self.error = None;
+                self.status = None;
+                self.screen = Screen::ExtraStudy;
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_extra_study_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.error = None;
+                self.screen = Screen::Menu;
+            }
+            KeyCode::Char(character) => {
+                let kind = ExtraStudy::ALL
+                    .into_iter()
+                    .find(|kind| kind.key() == character);
+                if let Some(kind) = kind {
+                    self.start_extra_study(kind);
+                }
+            }
             _ => {}
         }
     }
@@ -859,6 +938,21 @@ impl TuiApp {
         }
 
         self.handle_answer_key(key, SessionMode::Reviews);
+    }
+
+    fn handle_extra_study_quiz_key(&mut self, key: KeyEvent) {
+        if self.feedback.is_some() {
+            match key.code {
+                KeyCode::Enter => self.resolve_extra_study_feedback(),
+                KeyCode::Char('a') => self.accept_feedback_answer(false),
+                KeyCode::Char('s') => self.accept_feedback_answer(true),
+                KeyCode::Char('d') => self.ask_again_later(),
+                _ => {}
+            }
+            return;
+        }
+
+        self.handle_answer_key(key, SessionMode::ExtraStudy);
     }
 
     fn handle_done_key(&mut self, key: KeyEvent) {
@@ -980,17 +1074,35 @@ impl TuiApp {
     }
 
     fn start_session(&mut self, mode: SessionMode, limit: usize) {
-        let Some(client) = self.client.as_ref() else {
-            self.screen = Screen::Login;
-            return;
-        };
         let mut ids = self.available(mode);
         if mode == SessionMode::Reviews {
             fastrand::shuffle(&mut ids);
         }
         ids.truncate(limit);
+        self.start_session_with(mode, &ids);
+    }
 
-        match self.load_subjects(client, &ids) {
+    fn start_extra_study(&mut self, kind: ExtraStudy) {
+        let mut ids = self.extra_study(kind);
+        if ids.is_empty() {
+            self.error = Some(format!(
+                "There are no {} to study.",
+                kind.label().to_lowercase()
+            ));
+            return;
+        }
+        fastrand::shuffle(&mut ids);
+        ids.truncate(EXTRA_STUDY_SIZE);
+        self.start_session_with(SessionMode::ExtraStudy, &ids);
+    }
+
+    fn start_session_with(&mut self, mode: SessionMode, ids: &[u64]) {
+        let Some(client) = self.client.as_ref() else {
+            self.screen = Screen::Login;
+            return;
+        };
+
+        match self.load_subjects(client, ids) {
             Ok(subjects) => {
                 self.subjects = subjects;
                 self.subject_index = 0;
@@ -1011,11 +1123,14 @@ impl TuiApp {
                 self.screen = match mode {
                     SessionMode::Lessons => Screen::LessonStudy,
                     SessionMode::Reviews => Screen::ReviewQuiz,
+                    SessionMode::ExtraStudy => Screen::ExtraStudyQuiz,
                 };
             }
             Err(err) => {
                 self.error = Some(format!("Could not start {}: {err}", mode.label_lower()));
-                self.screen = Screen::Menu;
+                if mode != SessionMode::ExtraStudy {
+                    self.screen = Screen::Menu;
+                }
             }
         }
     }
@@ -1111,7 +1226,7 @@ impl TuiApp {
                     FeedbackAction::NextLesson
                 }
             }
-            SessionMode::Reviews => {
+            SessionMode::Reviews | SessionMode::ExtraStudy => {
                 if self.question == Question::Meaning {
                     if !correct {
                         self.incorrect_meaning_answers += 1;
@@ -1149,6 +1264,10 @@ impl TuiApp {
 
     /// Saves the current subject's result if it is complete and has not been saved yet.
     fn save_result(&mut self) {
+        // Extra study is only practice.
+        if self.screen == Screen::ExtraStudyQuiz {
+            return;
+        }
         let Some(feedback) = self.feedback.as_mut() else {
             return;
         };
@@ -1211,6 +1330,30 @@ impl TuiApp {
         }
     }
 
+    /// Moves on like in reviews, except that a wrong answer asks the item again later.
+    fn resolve_extra_study_feedback(&mut self) {
+        let Some(feedback) = self.feedback.take() else {
+            return;
+        };
+
+        self.answer_input.clear();
+        if !feedback.correct {
+            self.postpone_current(feedback.question);
+            return;
+        }
+        match feedback.action {
+            FeedbackAction::NextReviewQuestion => self.question = Question::Reading,
+            FeedbackAction::SubmitReview => {
+                self.subject_index += 1;
+                self.start_item();
+                if self.subject_index >= self.subjects.len() {
+                    self.screen = Screen::Done(SessionMode::ExtraStudy);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Sets up the current item's questions, from where they were left if it was postponed.
     fn start_item(&mut self) {
         let id = self.current_subject().map(|subject| subject.id);
@@ -1236,18 +1379,22 @@ impl TuiApp {
         if self.screen == Screen::ReviewQuiz {
             self.forget_incorrect_answer(feedback.question);
         }
+        self.answer_input.clear();
+        self.postpone_current(feedback.question);
+    }
 
+    /// Moves the current item to the end of the session, to continue with `question`.
+    fn postpone_current(&mut self, question: Question) {
         if self.subject_index < self.subjects.len() {
             let subject = self.subjects.remove(self.subject_index);
             let item = Postponed {
-                question: feedback.question,
+                question,
                 incorrect_meaning_answers: self.incorrect_meaning_answers,
                 incorrect_reading_answers: self.incorrect_reading_answers,
             };
             self.postponed.insert(subject.id, item);
             self.subjects.push(subject);
         }
-        self.answer_input.clear();
         self.start_item();
     }
 
@@ -1298,6 +1445,7 @@ impl TuiApp {
         match self.screen {
             Screen::LessonQuiz => self.resolve_lesson_feedback(),
             Screen::ReviewQuiz => self.resolve_review_feedback(),
+            Screen::ExtraStudyQuiz => self.resolve_extra_study_feedback(),
             _ => {}
         }
     }
@@ -1316,7 +1464,7 @@ impl TuiApp {
                     FeedbackAction::NextLesson
                 }
             }
-            Screen::ReviewQuiz => {
+            Screen::ReviewQuiz | Screen::ExtraStudyQuiz => {
                 if has_reading_question {
                     FeedbackAction::NextReviewQuestion
                 } else {
@@ -1357,6 +1505,19 @@ impl TuiApp {
         match mode {
             SessionMode::Lessons => self.progress.lessons(&self.database, Utc::now()),
             SessionMode::Reviews => self.progress.reviews(&self.database, Utc::now()),
+            SessionMode::ExtraStudy => Vec::new(),
+        }
+    }
+
+    fn extra_study(&self, kind: ExtraStudy) -> Vec<u64> {
+        let now = Utc::now();
+        match kind {
+            ExtraStudy::RecentLessons => {
+                let since = now - RECENT_LESSONS;
+                self.progress.recent_lessons(&self.database, since, now)
+            }
+            ExtraStudy::RecentMistakes => self.progress.study_history().mistakes(now),
+            ExtraStudy::Burned => self.progress.burned(&self.database, now),
         }
     }
 
@@ -1434,7 +1595,7 @@ impl TuiApp {
         ]))
         .block(
             Block::default()
-                .title_bottom(" r: reviews  l: lessons  t: log out  q: quit ")
+                .title_bottom(" r: reviews  l: lessons  e: extra study  t: log out  q: quit ")
                 .borders(Borders::ALL),
         );
         frame.render_widget(header, chunks[0]);
@@ -1537,6 +1698,58 @@ impl TuiApp {
         frame.render_widget(input, chunks[2]);
 
         self.render_status_panel(frame, chunks[3], "Enter starts. Esc returns to menu.");
+    }
+
+    fn render_extra_study(&self, frame: &mut Frame) {
+        let area = centered_rect(60, 14, frame.area());
+        frame.render_widget(Clear, area);
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(3),
+                Constraint::Length(7),
+                Constraint::Min(1),
+            ])
+            .split(area);
+
+        let title = Paragraph::new("Extra Study")
+            .alignment(Alignment::Center)
+            .block(Block::default().borders(Borders::ALL));
+        frame.render_widget(title, chunks[0]);
+
+        let mut lines = vec![
+            Line::styled(
+                "Practice without changing your SRS stages.",
+                Style::default().fg(Color::Gray),
+            ),
+            Line::default(),
+        ];
+        for kind in ExtraStudy::ALL {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("{}  ", kind.key()),
+                    Style::default().fg(Color::Cyan),
+                ),
+                Span::styled(
+                    format!("{:<16}", kind.label()),
+                    Style::default().add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("{:>5}", self.extra_study(kind).len()),
+                    Style::default().fg(Color::Yellow),
+                ),
+                Span::styled(
+                    format!("  {}", kind.description()),
+                    Style::default().fg(Color::Gray),
+                ),
+            ]));
+        }
+        let choices = Paragraph::new(lines)
+            .block(Block::default().borders(Borders::LEFT | Borders::RIGHT | Borders::BOTTOM));
+        frame.render_widget(choices, chunks[1]);
+
+        let fallback = format!("1-3 starts up to {EXTRA_STUDY_SIZE} items. Esc returns to menu.");
+        self.render_status_panel(frame, chunks[2], &fallback);
     }
 
     fn render_lesson_study(&self, frame: &mut Frame) {
@@ -1858,6 +2071,7 @@ impl SessionMode {
         match self {
             SessionMode::Lessons => "lessons",
             SessionMode::Reviews => "reviews",
+            SessionMode::ExtraStudy => "extra study",
         }
     }
 
@@ -1865,6 +2079,7 @@ impl SessionMode {
         match self {
             SessionMode::Lessons => "Lessons",
             SessionMode::Reviews => "Reviews",
+            SessionMode::ExtraStudy => "Extra study",
         }
     }
 
@@ -1872,6 +2087,7 @@ impl SessionMode {
         match self {
             SessionMode::Lessons => "Lesson",
             SessionMode::Reviews => "Review",
+            SessionMode::ExtraStudy => "Extra study",
         }
     }
 }
@@ -2438,7 +2654,10 @@ fn grade_meaning_answer(answer: &str, accepted_answers: &[String]) -> AnswerGrad
     }
 
     let mut typo_match = false;
-    for candidate in accepted_answers.iter().flat_map(|answer| meaning_forms(answer)) {
+    for candidate in accepted_answers
+        .iter()
+        .flat_map(|answer| meaning_forms(answer))
+    {
         if candidate == normalized {
             return AnswerGrade::Correct;
         }
@@ -2807,14 +3026,26 @@ mod tests {
     #[test]
     fn meaning_grading_allows_leaving_out_a_trailing_something() {
         let accepted = vec!["To Lose Something".to_string(), "Something".to_string()];
-        assert_eq!(grade_meaning_answer("to lose", &accepted), AnswerGrade::Correct);
+        assert_eq!(
+            grade_meaning_answer("to lose", &accepted),
+            AnswerGrade::Correct
+        );
         assert_eq!(
             grade_meaning_answer("to lose something", &accepted),
             AnswerGrade::Correct
         );
-        assert_eq!(grade_meaning_answer("to loose", &accepted), AnswerGrade::Typo);
-        assert_eq!(grade_meaning_answer("something", &accepted), AnswerGrade::Correct);
-        assert_eq!(grade_meaning_answer("to", &accepted), AnswerGrade::Incorrect);
+        assert_eq!(
+            grade_meaning_answer("to loose", &accepted),
+            AnswerGrade::Typo
+        );
+        assert_eq!(
+            grade_meaning_answer("something", &accepted),
+            AnswerGrade::Correct
+        );
+        assert_eq!(
+            grade_meaning_answer("to", &accepted),
+            AnswerGrade::Incorrect
+        );
     }
 
     fn app_showing(characters: &str, screen: Screen) -> TuiApp {
@@ -3447,6 +3678,53 @@ mod tests {
     }
 
     /// A client of a server that cannot be reached.
+    #[test]
+    fn extra_study_asks_wrong_answers_again_and_saves_nothing() {
+        let mut app = app_reviewing_two();
+        app.screen = Screen::ExtraStudyQuiz;
+        let answer = |app: &mut TuiApp, text: &str| {
+            app.answer_input = text.to_string();
+            app.grade_answer(SessionMode::ExtraStudy);
+            press(app, KeyCode::Enter);
+        };
+        answer(&mut app, "wheel");
+        assert_eq!(subject_ids(&app), [2, 1]);
+        assert_eq!((app.subject_index, app.question), (0, Question::Meaning));
+        for text in ["reincarnation", "りん", "reincarnation", "rin"] {
+            answer(&mut app, text);
+        }
+        assert_eq!(app.screen, Screen::Done(SessionMode::ExtraStudy));
+        assert_eq!((app.correct_answers, app.total_answers), (4, 5));
+        assert_eq!((app.unsent(), app.level_ups), (0, 0));
+        assert!(draw(&app, 80, 24).contains("Extra study complete"));
+    }
+
+    #[test]
+    fn extra_study_offers_recent_lessons_mistakes_and_burned_items() {
+        let mut app = app_with_dashboard();
+        app.client = Some(offline_client());
+        press(&mut app, KeyCode::Char('e'));
+        assert_eq!(app.screen, Screen::ExtraStudy);
+        let drawn = draw(&app, 80, 24);
+        for text in [
+            "Recent lessons      8",
+            "Recent mistakes     8",
+            "Burned items        0",
+        ] {
+            assert!(drawn.contains(text), "{text}");
+        }
+        press(&mut app, KeyCode::Char('3'));
+        assert_eq!(app.screen, Screen::ExtraStudy);
+        assert_eq!(
+            app.error.as_deref(),
+            Some("There are no burned items to study.")
+        );
+        press(&mut app, KeyCode::Char('2'));
+        assert_eq!(app.screen, Screen::ExtraStudyQuiz);
+        assert_eq!(app.subjects.len(), 8);
+        assert!(draw(&app, 80, 24).contains("Extra study 1/8"));
+    }
+
     fn offline_client() -> WaniKaniClient {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
