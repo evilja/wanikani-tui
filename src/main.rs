@@ -2438,8 +2438,7 @@ fn grade_meaning_answer(answer: &str, accepted_answers: &[String]) -> AnswerGrad
     }
 
     let mut typo_match = false;
-    for candidate in accepted_answers {
-        let candidate = normalize_answer(candidate);
+    for candidate in accepted_answers.iter().flat_map(|answer| meaning_forms(answer)) {
         if candidate == normalized {
             return AnswerGrade::Correct;
         }
@@ -2453,6 +2452,19 @@ fn grade_meaning_answer(answer: &str, accepted_answers: &[String]) -> AnswerGrad
     } else {
         AnswerGrade::Incorrect
     }
+}
+
+/// The normalized forms a meaning may be typed in: the meaning itself and, when it
+/// ends with the word "something" (as in "To Lose Something"), the meaning without it.
+fn meaning_forms(meaning: &str) -> Vec<String> {
+    let mut forms = vec![normalize_answer(meaning)];
+    let words: Vec<&str> = meaning.split_whitespace().collect();
+    if let Some((last, rest)) = words.split_last() {
+        if !rest.is_empty() && last.eq_ignore_ascii_case("something") {
+            forms.push(normalize_answer(&rest.join(" ")));
+        }
+    }
+    forms
 }
 
 fn is_meaning_typo(answer: &str, candidate: &str) -> bool {
@@ -2790,6 +2802,19 @@ mod tests {
             grade_meaning_answer("completely wrong", &accepted),
             AnswerGrade::Incorrect
         );
+    }
+
+    #[test]
+    fn meaning_grading_allows_leaving_out_a_trailing_something() {
+        let accepted = vec!["To Lose Something".to_string(), "Something".to_string()];
+        assert_eq!(grade_meaning_answer("to lose", &accepted), AnswerGrade::Correct);
+        assert_eq!(
+            grade_meaning_answer("to lose something", &accepted),
+            AnswerGrade::Correct
+        );
+        assert_eq!(grade_meaning_answer("to loose", &accepted), AnswerGrade::Typo);
+        assert_eq!(grade_meaning_answer("something", &accepted), AnswerGrade::Correct);
+        assert_eq!(grade_meaning_answer("to", &accepted), AnswerGrade::Incorrect);
     }
 
     fn app_showing(characters: &str, screen: Screen) -> TuiApp {
