@@ -67,10 +67,14 @@ sh = open "https://jisho.org/search/$1"
 
 button = F5
 sh = echo "$1" >> ~/words.txt
+
+# Any program gets the word as its last argument.
+button = alt+g
+sh = goldendict
 ```
 
 - `button` starts a button, and `sh` is the command it runs. A file can have several buttons, and lines starting with `#` are skipped.
-- The command runs as `sh -c '<sh>' wkt <word>`, so the word is `$1`. Radicals without characters use their name. It needs `sh`, so on Windows only with something like Git Bash on the `PATH`.
+- `sh` can be any program or shell command. A program with its arguments, such as `goldendict` or `mpv --volume=50`, gets the word as its last argument. A command with shell syntax (`$`, `;`, `|`, `&`, `<`, `>`, parentheses or backquotes) runs as `sh -c '<sh>' wkt <word>`, so the word is `$1` and it goes wherever you put `"$1"`. Radicals without characters use their name. It needs `sh`, so on Windows only with something like Git Bash on the `PATH`.
 - Keys are a character, `F1` to `F12`, or either with `ctrl+` or `alt+` in front, such as `alt+j` or `ctrl+alt+k`.
 - Keys with `ctrl+` or `alt+`, and `F1` to `F12`, work while the item is shown, even while typing an answer. Plain characters would be typed, so they work only on the lesson pages and after answering, and never in place of the app's own keys. Some terminals send `ctrl+h`, `ctrl+i`, `ctrl+j` and `ctrl+m` as other keys, so `alt+` is safer.
 - What the command prints is hidden, so it does not cover the app. If it fails, the last line it wrote to stderr is shown.

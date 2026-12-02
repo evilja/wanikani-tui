@@ -33,7 +33,9 @@ use buttons::Button;
 use curses::Terminal;
 use database::Database;
 use keys::{KeyCode, KeyEvent, KeyModifiers};
-use progress::{Account, Assignment, ChangeKind, Progress, Rejection, ReviewStatistic, SrsSystem};
+use progress::{
+    Account, Assignment, ChangeKind, Progress, Rejection, ReviewStatistic, SrsSystem, StudyMaterial,
+};
 use ui::{
     Alignment, Block, BorderType, Borders, Clear, Color, Constraint, Direction, Frame, Layout,
     Line, Modifier, Paragraph, Rect, Span, Style,
@@ -579,6 +581,10 @@ impl TuiApp {
             .merge(download.assignments, download.updated_at);
         self.progress
             .merge_statistics(download.statistics, download.statistics_updated_at);
+        self.progress.merge_study_materials(
+            download.study_materials,
+            download.study_materials_updated_at,
+        );
         self.save_progress();
     }
 
@@ -723,6 +729,7 @@ impl TuiApp {
             database_path: self.database_path.clone(),
             updated_at: self.progress.assignments_updated_at(),
             statistics_updated_at: self.progress.statistics_updated_at.clone(),
+            study_materials_updated_at: self.progress.study_materials_updated_at.clone(),
         };
         background::spawn_sync(sync, self.event_sender.clone());
     }
@@ -1174,7 +1181,11 @@ impl TuiApp {
 
         let has_reading_question = subject.has_reading_question();
         let expected = match self.question {
-            Question::Meaning => subject.accepted_meanings(),
+            Question::Meaning => {
+                let mut meanings = subject.accepted_meanings();
+                meanings.extend(self.progress.meaning_synonyms(subject.id));
+                meanings
+            }
             Question::Reading => subject.accepted_readings(),
         };
         let typed = match self.question {
@@ -2193,6 +2204,13 @@ impl WaniKaniClient {
         self.updated("review_statistics", updated_after)
     }
 
+    fn updated_study_materials(
+        &self,
+        updated_after: Option<&str>,
+    ) -> AppResult<(Vec<StudyMaterial>, Option<String>)> {
+        self.updated("study_materials", updated_after)
+    }
+
     fn srs_systems(&self) -> AppResult<Vec<SrsSystem>> {
         Ok(self.updated("spaced_repetition_systems", None)?.0)
     }
@@ -2334,12 +2352,9 @@ impl WaniKaniClient {
         Ok(())
     }
 
-    fn study_material_for_subject(
-        &self,
-        subject_id: u64,
-    ) -> AppResult<Option<ApiResource<StudyMaterialData>>> {
+    fn study_material_for_subject(&self, subject_id: u64) -> AppResult<Option<StudyMaterial>> {
         let url = self.url(&format!("study_materials?subject_ids={subject_id}"));
-        let page: CollectionResponse<ApiResource<StudyMaterialData>> = self.get_json(&url)?;
+        let page: CollectionResponse<StudyMaterial> = self.get_json(&url)?;
         Ok(page.data.into_iter().next())
     }
 
@@ -2525,12 +2540,6 @@ struct Reading {
     /// For kanji: "onyomi", "kunyomi" or "nanori".
     #[serde(default, rename = "type")]
     kind: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct StudyMaterialData {
-    #[serde(default)]
-    meaning_synonyms: Vec<String>,
 }
 
 impl ApiResource<SubjectData> {
@@ -3279,6 +3288,18 @@ mod tests {
                 }
                 assert_eq!(grid.style(0, 1).bg, Color::Reset);
                 assert_eq!(grid.style(40, 0).bg, Color::Reset);
+                // So are the titles and the progress bar in the borders.
+                let bottom = (0..height as usize)
+                    .rev()
+                    .find(|y| grid.style(2, *y).bg == color)
+                    .unwrap()
+                    + 1;
+                assert_eq!(grid.style(1, 0).bg, Color::Reset);
+                if screen == Screen::LessonStudy {
+                    // The only lesson is shown, so the bar is full.
+                    assert_eq!(grid.style(1, bottom).fg, Color::Indexed(2));
+                }
+                assert_eq!(grid.style(1, bottom).bg, Color::Reset);
                 let ink = Color::Indexed(SUBJECT_INK.index().unwrap());
                 let mut cells = (2..78).flat_map(|x| (1..3).map(move |y| (x, y)));
                 assert!(cells.any(|(x, y)| grid.style(x, y).fg == ink));
@@ -3816,6 +3837,7 @@ mod tests {
             (200, "", empty_page()),
             (200, "", empty_page()),
             (200, "", empty_page()),
+            (200, "", empty_page()),
             (200, "", review),
         ]);
         app.client = Some(client);
@@ -3832,7 +3854,8 @@ mod tests {
         let updated = "updated_after=2020-01-02T00:00:00Z";
         assert_eq!(requests[2].trim(), format!("GET /assignments?{updated}"));
         assert_eq!(requests[3].trim(), "GET /review_statistics");
-        assert!(requests[5].starts_with("POST /reviews"));
+        assert_eq!(requests[4].trim(), "GET /study_materials");
+        assert!(requests[6].starts_with("POST /reviews"));
     }
 
     #[test]
@@ -3914,11 +3937,17 @@ mod tests {
             )
         };
         let time = r#""2026-01-02T03:04:05.000000Z""#;
+        let study_materials = format!(
+            r#"{{"data":[{{"id":9,"object":"study_material","data_updated_at":{time},
+            "data":{{"subject_id":1,"meaning_synonyms":["single minded"]}}}}],
+            "data_updated_at":{time},"pages":{{"next_url":null}}}}"#
+        );
         let (client, server) = mock_server(vec![
             (200, "", user_response("me")),
             (200, "", empty_page()),
             (200, "", empty_page()),
             (200, "", empty_page()),
+            (200, "", study_materials),
             (
                 200,
                 "",
@@ -3926,6 +3955,7 @@ mod tests {
             ),
             (200, "", page(&[3], "null", time)),
             (200, "", user_response("me")),
+            (200, "", empty_page()),
             (200, "", empty_page()),
             (200, "", empty_page()),
             (200, "", empty_page()),
@@ -3946,18 +3976,28 @@ mod tests {
         fs::remove_dir_all(&directory).unwrap();
 
         assert!(app.status.is_none(), "{:?}", app.status);
-        assert_eq!(
-            server
-                .join()
-                .unwrap()
+        assert_eq!(app.progress.meaning_synonyms(1), ["single minded"]);
+        let requests = server.join().unwrap();
+        let requests_for = |collection: &str| {
+            requests
                 .iter()
                 .map(|request| request.trim())
-                .filter(|request| request.starts_with("GET /subjects"))
-                .collect::<Vec<_>>(),
+                .filter(|request| request.starts_with(&format!("GET /{collection}")))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            requests_for("subjects"),
             [
                 "GET /subjects",
                 "GET /subjects?page_after_id=2",
                 "GET /subjects?updated_after=2026-01-02T03:04:05.000000Z",
+            ]
+        );
+        assert_eq!(
+            requests_for("study_materials"),
+            [
+                "GET /study_materials",
+                "GET /study_materials?updated_after=2026-01-02T03:04:05.000000Z",
             ]
         );
 
@@ -4029,6 +4069,42 @@ mod tests {
                     .is_some_and(|feedback| feedback.correct)
             );
         }
+    }
+
+    #[test]
+    fn the_users_synonyms_are_accepted() {
+        let mut app = app_showing("輪", Screen::ReviewQuiz);
+        let answer = |app: &mut TuiApp, typed: &str| {
+            app.feedback = None;
+            app.question = Question::Meaning;
+            app.answer_input = typed.to_string();
+            app.grade_answer(SessionMode::Reviews);
+            app.feedback
+                .as_ref()
+                .is_some_and(|feedback| feedback.correct)
+        };
+
+        // Synonyms from WaniKani.
+        assert!(!answer(&mut app, "single minded"));
+        let mut material = StudyMaterial::default();
+        material.data.subject_id = 1;
+        material.data.meaning_synonyms = vec!["single minded".to_string()];
+        app.progress.merge_study_materials(vec![material], None);
+        assert!(answer(&mut app, "Single-minded"));
+
+        // A synonym added here counts at once, before it is sent.
+        assert!(!answer(&mut app, "rebirth"));
+        press(&mut app, KeyCode::Char('s'));
+        assert_eq!(
+            app.status.as_deref(),
+            Some("Synonym added and answer accepted.")
+        );
+        assert_eq!(
+            app.progress.meaning_synonyms(1),
+            ["single minded", "rebirth"]
+        );
+        app.subject_index = 0;
+        assert!(answer(&mut app, "rebirth"));
     }
 
     #[test]

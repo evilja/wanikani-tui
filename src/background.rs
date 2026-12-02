@@ -10,7 +10,9 @@ use std::thread::{self, JoinHandle};
 use chrono::{DateTime, Duration, Utc};
 
 use crate::database::Database;
-use crate::progress::{self, Account, Assignment, Change, ChangeKind, ReviewStatistic, SrsSystem};
+use crate::progress::{
+    self, Account, Assignment, Change, ChangeKind, ReviewStatistic, SrsSystem, StudyMaterial,
+};
 use crate::{ApiError, AppResult, WaniKaniClient};
 
 /// Changes older than this are sent with the time they were made. For others WaniKani's clock is
@@ -51,6 +53,8 @@ pub struct Download {
     pub updated_at: Option<String>,
     pub statistics: Vec<ReviewStatistic>,
     pub statistics_updated_at: Option<String>,
+    pub study_materials: Vec<StudyMaterial>,
+    pub study_materials_updated_at: Option<String>,
 }
 
 #[derive(Debug)]
@@ -204,6 +208,8 @@ pub struct Sync {
     pub updated_at: Option<String>,
     /// When the newest known review statistic was updated.
     pub statistics_updated_at: Option<String>,
+    /// When the newest known study material was updated.
+    pub study_materials_updated_at: Option<String>,
 }
 
 /// Starts a thread that loads the stored subjects, if there are none yet, and downloads what changed.
@@ -231,6 +237,8 @@ impl Sync {
         let (assignments, updated_at) = client.updated_assignments(self.updated_at.as_deref())?;
         let (statistics, statistics_updated_at) =
             client.updated_statistics(self.statistics_updated_at.as_deref())?;
+        let (study_materials, study_materials_updated_at) =
+            client.updated_study_materials(self.study_materials_updated_at.as_deref())?;
         let download = Box::new(Download {
             account,
             systems,
@@ -238,6 +246,8 @@ impl Sync {
             updated_at,
             statistics,
             statistics_updated_at,
+            study_materials,
+            study_materials_updated_at,
         });
         let _ = events.send(Event::Progress {
             session: self.session,

@@ -92,6 +92,22 @@ pub struct ReviewStatistic {
     data: ReviewStatisticData,
 }
 
+/// How an API resource of a study material is laid out. It holds the user's own meanings.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct StudyMaterial {
+    pub id: u64,
+    #[serde(default)]
+    data_updated_at: Option<DateTime<Utc>>,
+    pub data: StudyMaterialData,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct StudyMaterialData {
+    pub subject_id: u64,
+    #[serde(default)]
+    pub meaning_synonyms: Vec<String>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct ReviewStatisticData {
     subject_id: u64,
@@ -264,6 +280,12 @@ pub struct Progress {
     /// dates that the history uses.
     #[serde(default)]
     has_statistics: bool,
+    /// The user's synonyms, as WaniKani last reported them, by subject.
+    #[serde(default)]
+    study_materials: HashMap<u64, StudyMaterial>,
+    /// When the newest study material was updated, as reported by WaniKani.
+    #[serde(default)]
+    pub study_materials_updated_at: Option<String>,
     /// The current state of assignments that have changes, by subject.
     #[serde(skip)]
     predicted: HashMap<u64, Assignment>,
@@ -357,6 +379,37 @@ impl Progress {
         self.statistics_updated_at = updated_at.or(self.statistics_updated_at.take());
         self.has_statistics = true;
         self.update_reported_history();
+    }
+
+    /// Takes over the study materials that WaniKani reported.
+    pub fn merge_study_materials(
+        &mut self,
+        materials: Vec<StudyMaterial>,
+        updated_at: Option<String>,
+    ) {
+        for material in materials {
+            let subject_id = material.data.subject_id;
+            let known = self.study_materials.get(&subject_id);
+            if known.is_none_or(|known| known.data_updated_at <= material.data_updated_at) {
+                self.study_materials.insert(subject_id, material);
+            }
+        }
+        self.study_materials_updated_at = updated_at.or(self.study_materials_updated_at.take());
+    }
+
+    /// The meanings the user added to a subject, including those not sent yet.
+    pub fn meaning_synonyms(&self, subject_id: u64) -> Vec<String> {
+        let known = self.study_materials.get(&subject_id);
+        let added = self.changes.iter().filter_map(|change| match &change.kind {
+            ChangeKind::AddSynonym(synonym) if change.subject_id == subject_id => Some(synonym),
+            _ => None,
+        });
+        known
+            .into_iter()
+            .flat_map(|material| &material.data.meaning_synonyms)
+            .chain(added)
+            .cloned()
+            .collect()
     }
 
     /// What was studied, both in this app and as WaniKani reports it.
@@ -568,6 +621,17 @@ impl Progress {
             if let Some(predicted) = self.predicted.remove(&change.subject_id) {
                 self.assignments.insert(change.subject_id, predicted);
             }
+        }
+        // Keeps a sent synonym until WaniKani reports it.
+        if let Some(Change {
+            subject_id,
+            kind: ChangeKind::AddSynonym(synonym),
+            ..
+        }) = self.change(id).cloned()
+        {
+            let material = self.study_materials.entry(subject_id).or_default();
+            material.data.subject_id = subject_id;
+            material.data.meaning_synonyms.push(synonym);
         }
         self.remove(id, assignment);
     }
@@ -859,6 +923,47 @@ mod tests {
         let day = stored.history.day(date);
         assert_eq!((day.reviews, day.correct, day.lessons), (1, 0, 1));
         assert_eq!(stored.history.mistakes(time(NOW)), [1]);
+    }
+
+    #[test]
+    fn synonyms_are_known_before_and_after_they_are_sent() {
+        let material = |subject_id, at: &str, synonyms: &[&str]| StudyMaterial {
+            id: subject_id + 500,
+            data_updated_at: Some(time(at)),
+            data: StudyMaterialData {
+                subject_id,
+                meaning_synonyms: synonyms.iter().map(|synonym| synonym.to_string()).collect(),
+            },
+        };
+        let mut progress = progress(2);
+        progress.merge_study_materials(
+            vec![material(1, NOW, &["single minded"])],
+            Some(NOW.to_string()),
+        );
+        assert_eq!(progress.study_materials_updated_at.as_deref(), Some(NOW));
+        assert_eq!(progress.meaning_synonyms(1), ["single minded"]);
+        assert!(progress.meaning_synonyms(2).is_empty());
+
+        // Waiting to be sent, then sent.
+        let synonym = ChangeKind::AddSynonym("leg".to_string());
+        progress.add(2, String::new(), None, synonym, time(NOW));
+        assert_eq!(progress.meaning_synonyms(2), ["leg"]);
+        progress.finish(0, None);
+        assert_eq!(progress.meaning_synonyms(2), ["leg"]);
+        let stored: Progress = serde_json::from_slice(&progress.json()).unwrap();
+        assert_eq!(stored.meaning_synonyms(2), ["leg"]);
+
+        // An older report does not replace a newer one.
+        progress.merge_study_materials(
+            vec![
+                material(2, DUE, &["leg", "foot"]),
+                material(1, "2026-02-27T10:00:00Z", &[]),
+            ],
+            None,
+        );
+        assert_eq!(progress.meaning_synonyms(1), ["single minded"]);
+        assert_eq!(progress.meaning_synonyms(2), ["leg", "foot"]);
+        assert_eq!(progress.study_materials_updated_at.as_deref(), Some(NOW));
     }
 
     fn statistic(subject_id: u64, at: &str, incorrect: u64, streak: u64) -> ReviewStatistic {

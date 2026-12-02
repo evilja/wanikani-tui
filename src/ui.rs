@@ -630,12 +630,13 @@ impl Block {
             }
         }
 
-        // Titles start after the corner and stop before the other one.
+        // Titles start after the corner and stop before the other one, and are drawn over the
+        // border, so a plain border keeps them off the background too.
         let start = left + u16::from(self.borders.has(Borders::LEFT));
         let end = area.right() - u16::from(self.borders.has(Borders::RIGHT));
         for (title, y) in [(&self.title, top), (&self.title_bottom, bottom)] {
             if let Some(title) = title {
-                frame.print_line(start, y, title, style, end);
+                frame.print_line(start, y, title, border_style, end);
             }
         }
     }

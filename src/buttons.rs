@@ -197,12 +197,23 @@ fn parse(text: &str) -> Result<Vec<Button>, String> {
     Ok(buttons)
 }
 
+/// The shell command for `sh`. A program with arguments gets the word as its last argument, and
+/// anything with shell syntax is left as it is, to use the word as `$1`.
+fn command_line(sh: &str) -> String {
+    let is_program = !sh.contains([';', '|', '&', '<', '>', '(', ')', '`', '$', '\n']);
+    if is_program {
+        format!("{} \"$1\"", sh.trim_end())
+    } else {
+        sh.to_string()
+    }
+}
+
 /// Runs the button's command with `word` in the background. Its output is not shown, as it would
 /// cover the app, but what it writes to stderr is reported if it fails.
 pub fn run(button: &Button, word: &str, events: Sender<Event>) -> io::Result<()> {
     let mut child = Command::new("sh")
         .arg("-c")
-        .arg(&button.sh)
+        .arg(command_line(&button.sh))
         .arg("wkt")
         .arg(word)
         .stdin(Stdio::null())
@@ -235,6 +246,48 @@ mod tests {
 
     fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
         KeyEvent::new(code, modifiers)
+    }
+
+    #[test]
+    fn commands_without_the_word_get_it_at_the_end() {
+        assert_eq!(command_line("goldendict "), "goldendict \"$1\"");
+        let program = "mpv --title \"word audio\"";
+        assert_eq!(command_line(program), format!("{program} \"$1\""));
+        for script in [
+            "open \"https://jisho.org/search/$1\"",
+            "echo oops >&2; exit 3",
+            "goldendict &",
+            "sdcv -n | head",
+        ] {
+            assert_eq!(command_line(script), script);
+        }
+    }
+
+    #[test]
+    fn programs_run_with_the_word() {
+        let dir = std::env::temp_dir().join(format!("wkt-program-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let word = dir.join("足 word");
+        let (events, failures) = std::sync::mpsc::channel();
+        let button = |sh: &str| Button {
+            key: Key::parse("F5").unwrap(),
+            sh: sh.to_string(),
+        };
+        run(&button("touch"), word.to_str().unwrap(), events.clone()).unwrap();
+        // Failures are reported with the last line written to stderr.
+        run(&button("ls"), "/no/such/file", events).unwrap();
+        let failure = failures.recv_timeout(std::time::Duration::from_secs(5));
+        let Ok(Event::ButtonFailed(message)) = failure else {
+            panic!("the failure was not reported");
+        };
+        assert!(message.starts_with("F5 failed: "), "{message}");
+        assert!(message.contains("/no/such/file"), "{message}");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !word.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(word.exists());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
