@@ -985,6 +985,9 @@ impl TuiApp {
             return;
         };
         let mut ids = self.available(mode);
+        if mode == SessionMode::Reviews {
+            fastrand::shuffle(&mut ids);
+        }
         ids.truncate(limit);
 
         match self.load_subjects(client, &ids) {
