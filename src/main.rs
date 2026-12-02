@@ -1190,7 +1190,9 @@ impl TuiApp {
         // Like on WaniKani, the other reading of a kanji is not a mistake.
         self.answer_hint = match self.question {
             Question::Meaning => None,
-            Question::Reading => subject.other_reading_hint(&typed),
+            Question::Reading => subject
+                .other_reading_hint(&typed)
+                .or_else(|| self.kanji_reading_hint(subject, &typed)),
         };
         if self.answer_hint.is_some() {
             return;
@@ -1495,6 +1497,31 @@ impl TuiApp {
             self.level_ups += 1;
             self.notification = Some(change.notification(display_name));
         }
+    }
+
+    /// A hint asking for the vocabulary reading when `typed` is a reading of the kanji that the
+    /// vocabulary is written with, such as そく for 足 (あし).
+    fn kanji_reading_hint(
+        &self,
+        subject: &ApiResource<SubjectData>,
+        typed: &str,
+    ) -> Option<String> {
+        if subject.object != "vocabulary" || matches_answer(typed, &subject.accepted_readings()) {
+            return None;
+        }
+        let kanji = self.database.kanji(subject.characters()?)?;
+        let normalized = normalize_answer(typed);
+        let reading = kanji
+            .data
+            .readings
+            .iter()
+            .find(|reading| normalize_answer(&reading.reading) == normalized)?;
+        Some(match reading.kind.as_deref().map(reading_kind_label) {
+            Some(kind) => {
+                format!("That is the kanji's {kind}. Type the vocabulary reading instead.")
+            }
+            None => "That is the kanji's reading. Type the vocabulary reading instead.".to_string(),
+        })
     }
 
     fn current_subject(&self) -> Option<&ApiResource<SubjectData>> {
@@ -3990,6 +4017,44 @@ mod tests {
                     .is_some_and(|feedback| feedback.correct)
             );
         }
+    }
+
+    #[test]
+    fn the_kanji_reading_of_a_vocabulary_asks_again_without_grading() {
+        let mut app = app_showing("足", Screen::ReviewQuiz);
+        app.subjects[0].data.readings = vec![Reading {
+            reading: "あし".to_string(),
+            accepted_answer: true,
+            kind: None,
+        }];
+        let kanji = serde_json::json!({
+            "id": 2, "object": "kanji", "data": {
+                "slug": "足", "characters": "足",
+                "readings": [
+                    {"reading": "そく", "primary": true, "accepted_answer": true, "type": "onyomi"},
+                    {"reading": "あし", "primary": false, "accepted_answer": false, "type": "kunyomi"}
+                ]
+            }
+        });
+        let mut database = Database::default();
+        database.merge(vec![serde_json::from_value(kanji).unwrap()], None);
+        app.database = Arc::new(database);
+        app.question = Question::Reading;
+
+        app.answer_input = "soku".to_string();
+        app.grade_answer(SessionMode::Reviews);
+        assert!(app.feedback.is_none());
+        assert_eq!((app.total_answers, app.incorrect_reading_answers), (0, 0));
+        let hint = "That is the kanji's on'yomi. Type the vocabulary reading instead.";
+        assert!(draw(&app, 80, 24).contains(hint));
+
+        app.answer_input = "ashi".to_string();
+        app.grade_answer(SessionMode::Reviews);
+        assert!(
+            app.feedback
+                .as_ref()
+                .is_some_and(|feedback| feedback.correct)
+        );
     }
 
     #[test]

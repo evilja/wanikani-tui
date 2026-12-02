@@ -72,4 +72,11 @@ impl Database {
     pub fn subject(&self, id: u64) -> Option<&ApiResource<SubjectData>> {
         self.subjects.get(&id)
     }
+
+    /// The kanji written with `characters`, if there is one.
+    pub fn kanji(&self, characters: &str) -> Option<&ApiResource<SubjectData>> {
+        self.subjects
+            .values()
+            .find(|subject| subject.object == "kanji" && subject.characters() == Some(characters))
+    }
 }
