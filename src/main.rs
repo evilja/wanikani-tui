@@ -152,6 +152,28 @@ enum Question {
     Reading,
 }
 
+impl Question {
+    /// Whether `character` can be typed in an answer. Readings are typed as romaji or kana.
+    fn allows(self, character: char) -> bool {
+        match self {
+            Question::Meaning => is_meaning_character(character),
+            Question::Reading => {
+                character.is_ascii_alphabetic()
+                    || matches!(character, '-' | '\'')
+                    || is_standard_kana(character)
+            }
+        }
+    }
+
+    /// Says how answers are written, for when one is not.
+    fn script_hint(self) -> &'static str {
+        match self {
+            Question::Meaning => "Type the meaning in Latin letters.",
+            Question::Reading => "Type the reading in kana.",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FeedbackAction {
     ContinueQuestion,
@@ -975,10 +997,11 @@ impl TuiApp {
                 self.answer_hint = None;
                 self.answer_input.pop();
             }
-            KeyCode::Char(character) => {
+            KeyCode::Char(character) if self.question.allows(character) => {
                 self.answer_hint = None;
                 self.answer_input.push(character);
             }
+            KeyCode::Char(_) => self.answer_hint = Some(self.question.script_hint().to_string()),
             _ => {}
         }
     }
@@ -1192,6 +1215,15 @@ impl TuiApp {
             Question::Meaning => self.answer_input.trim().to_string(),
             Question::Reading => to_hiragana(self.answer_input.trim()),
         };
+        // Romaji that is not a kana, like "kq", is not an answer yet.
+        let is_written = match self.question {
+            Question::Meaning => typed.chars().all(is_meaning_character),
+            Question::Reading => typed.chars().all(is_standard_kana),
+        };
+        if !is_written {
+            self.answer_hint = Some(self.question.script_hint().to_string());
+            return;
+        }
         // Like on WaniKani, the other reading of a kanji is not a mistake.
         self.answer_hint = match self.question {
             Question::Meaning => None,
@@ -2681,6 +2713,21 @@ fn to_hiragana(text: &str) -> String {
     converted.to_hiragana()
 }
 
+/// Whether `character` can be in a meaning: a Latin letter, a digit, a space, or punctuation that
+/// WaniKani's meanings use, as in "Doctor's Office", "Mr. And Mrs." or "Résumé".
+fn is_meaning_character(character: char) -> bool {
+    let is_latin_letter = character.is_ascii_alphabetic()
+        || (character.is_alphabetic() && ('\u{C0}'..='\u{24F}').contains(&character));
+    is_latin_letter || character.is_ascii_digit() || " '’-.,?!()/".contains(character)
+}
+
+/// Whether `character` is a hiragana or katakana in use today, or the long vowel mark ー. Leaves out
+/// half-width katakana and obsolete kana like ゐ.
+fn is_standard_kana(character: char) -> bool {
+    matches!(character, 'ぁ'..='ゖ' | 'ァ'..='ヶ' | 'ー')
+        && !matches!(character, 'ゐ' | 'ゑ' | 'ヰ' | 'ヱ')
+}
+
 /// How a kanji reading type from WaniKani is written.
 fn reading_kind_label(kind: &str) -> &'static str {
     match kind {
@@ -4031,6 +4078,68 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
         assert_eq!(app.screen, Screen::ReviewQuiz);
         assert_eq!(app.subjects.len(), 2);
+    }
+
+    fn type_text(app: &mut TuiApp, text: &str) {
+        text.chars()
+            .for_each(|character| press(app, KeyCode::Char(character)));
+    }
+
+    #[test]
+    fn meanings_are_typed_in_latin_letters() {
+        let mut app = app_reviewing_two();
+        type_text(&mut app, "w輪");
+        assert_eq!(app.answer_input, "w");
+        assert!(draw(&app, 80, 24).contains("Type the meaning in Latin letters."));
+        type_text(&mut app, "あhеel"); // The е is Cyrillic.
+        assert_eq!(app.answer_input, "whel");
+        assert!(app.answer_hint.is_none());
+
+        for meaning in [
+            "Doctor's Office",
+            "Eating One’s Fill",
+            "Mr. And Mrs.",
+            "Résumé",
+            "3.3 Square Meters",
+            "Letter (Of The Alphabet)",
+            "Happy New Year!",
+        ] {
+            assert!(meaning.chars().all(is_meaning_character), "{meaning}");
+        }
+    }
+
+    #[test]
+    fn readings_are_typed_in_romaji_or_standard_kana() {
+        let mut app = app_reviewing_two();
+        app.question = Question::Reading;
+        type_text(&mut app, "ri 1輪ﾘゐn");
+        assert_eq!(app.answer_input, "rin");
+        assert!(app.answer_hint.is_none());
+        type_text(&mut app, "リン");
+        assert_eq!(app.answer_input, "rinリン");
+        assert_eq!(to_hiragana("ba-"), "ばー");
+
+        for reading in ["ばつゲーム", "エッフェルとう", "にしヨーロッパ"] {
+            assert!(reading.chars().all(is_standard_kana), "{reading}");
+        }
+    }
+
+    #[test]
+    fn romaji_that_is_not_kana_is_not_graded() {
+        let mut app = app_reviewing_two();
+        app.question = Question::Reading;
+        answer(&mut app, "rinq");
+        assert!(app.feedback.is_none());
+        assert_eq!(app.total_answers, 0);
+        assert!(draw(&app, 80, 24).contains("Type the reading in kana."));
+
+        app.answer_hint = None;
+        answer(&mut app, "rin");
+        assert!(
+            app.feedback
+                .as_ref()
+                .is_some_and(|feedback| feedback.correct)
+        );
     }
 
     #[test]

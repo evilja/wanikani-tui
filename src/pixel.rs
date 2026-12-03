@@ -46,6 +46,12 @@ impl Font {
         usize::from(self.0[1]) / 14
     }
 
+    /// Blank pixels kept at each side of a character, about as many as kanji have. Characters with
+    /// more, such as narrow kana, are trimmed, so that they are as close together as kanji.
+    fn max_bearing(&self) -> usize {
+        usize::from(self.0[1]).div_ceil(25)
+    }
+
     fn row_bytes(&self) -> usize {
         usize::from(self.0[1]).div_ceil(8)
     }
@@ -66,11 +72,14 @@ impl Font {
                 std::cmp::Ordering::Less => low = middle + 1,
                 std::cmp::Ordering::Greater => high = middle,
                 std::cmp::Ordering::Equal => {
-                    return Some(Glyph {
+                    let mut glyph = Glyph {
+                        left: 0,
                         width: candidate[4].into(),
                         row_bytes: self.row_bytes(),
                         bitmap: &candidate[GLYPH_HEADER..],
-                    });
+                    };
+                    glyph.trim(self.height(), self.max_bearing());
+                    return Some(glyph);
                 }
             }
         }
@@ -86,14 +95,31 @@ impl Font {
 
 #[derive(Clone, Copy)]
 struct Glyph {
-    /// Width in pixels.
+    /// The first column of the bitmap that is drawn.
+    left: usize,
+    /// Width in pixels of the columns that are drawn.
     width: usize,
     row_bytes: usize,
     bitmap: &'static [u8],
 }
 
 impl Glyph {
+    /// Leaves out blank columns at the sides, except for `max_bearing` of them.
+    fn trim(&mut self, height: usize, max_bearing: usize) {
+        let is_inked = |x: usize| (0..height).any(|y| self.is_set(x, y));
+        let Some(first) = (0..self.width).find(|x| is_inked(*x)) else {
+            return;
+        };
+        let last = (0..self.width).rfind(|x| is_inked(*x)).unwrap_or(first);
+        let left = first.saturating_sub(max_bearing);
+        let right = (last + 1 + max_bearing).min(self.width);
+        self.left = left;
+        self.width = right - left;
+    }
+
+    /// Whether the pixel at `x`, counted from the first column that is drawn, and `y` is set.
     fn is_set(&self, x: usize, y: usize) -> bool {
+        let x = self.left + x;
         self.bitmap
             .get(y * self.row_bytes + x / 8)
             .is_some_and(|byte| byte >> (x % 8) & 1 == 1)
@@ -542,6 +568,27 @@ mod tests {
         assert_eq!(size("南東", 118, 24).1, 24);
         assert_eq!(size("南東", 76, 20), (58, 14));
         assert_eq!(size("南東", 48, 23), (41, 10));
+    }
+
+    #[test]
+    fn narrow_characters_are_as_close_as_kanji() {
+        // Blank columns between the ink of two neighboring characters.
+        let gap = |pair: &str, font: &Font| {
+            let glyphs = font.glyphs(pair).unwrap();
+            let is_inked = |glyph: &Glyph, x: usize| (0..font.height()).any(|y| glyph.is_set(x, y));
+            let right = (0..glyphs[0].width)
+                .rev()
+                .take_while(|x| !is_inked(&glyphs[0], *x));
+            let left = (0..glyphs[1].width).take_while(|x| !is_inked(&glyphs[1], *x));
+            right.count() + font.spacing() + left.count()
+        };
+        for font in FONTS {
+            let kanji = gap("下町", font);
+            for pair in ["足り", "りる"] {
+                // Kanji differ by a pixel or so among themselves.
+                assert!(gap(pair, font) <= kanji + 1, "{pair} {}", font.height());
+            }
+        }
     }
 
     #[test]
