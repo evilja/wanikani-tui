@@ -1,5 +1,5 @@
 mod background;
-mod buttons;
+mod config;
 mod curses;
 mod database;
 mod effects;
@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use wana_kana::ConvertJapanese;
 
 use background::{Download, Event as BackgroundEvent, Failure, Job, Saver};
-use buttons::Button;
+use config::{Action, Button, Keymap};
 use curses::Terminal;
 use database::Database;
 use keys::{KeyCode, KeyEvent, KeyModifiers};
@@ -80,8 +80,30 @@ const VOCABULARY_COLOR: Color = Color::Indexed(91); // #8700af
 type AppResult<T> = Result<T, Box<dyn Error>>;
 
 fn main() -> AppResult<()> {
+    if std::env::args().nth(1).as_deref() == Some("--lsconf") {
+        list_config();
+        return Ok(());
+    }
     let mut terminal = Terminal::start();
     TuiApp::new(load_stored_token(), Storage::for_user()).run(&mut terminal)
+}
+
+/// Prints every setting with its value, and what is wrong in the files to stderr.
+fn list_config() {
+    let Some(dir) = config::config_dir() else {
+        eprintln!("Could not find HOME for the settings.");
+        println!("{}", config::list(&config::Config::default()));
+        return;
+    };
+    let (config, problems) = config::load(&dir);
+    println!(
+        "# The settings and their values. Change them in *.conf files in {}.\n",
+        dir.display()
+    );
+    println!("{}", config::list(&config));
+    for problem in problems {
+        eprintln!("{problem}");
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,11 +143,11 @@ impl ExtraStudy {
         ExtraStudy::Burned,
     ];
 
-    fn key(self) -> char {
+    fn action(self) -> Action {
         match self {
-            ExtraStudy::RecentLessons => '1',
-            ExtraStudy::RecentMistakes => '2',
-            ExtraStudy::Burned => '3',
+            ExtraStudy::RecentLessons => Action::RecentLessons,
+            ExtraStudy::RecentMistakes => Action::RecentMistakes,
+            ExtraStudy::Burned => Action::Burned,
         }
     }
 
@@ -288,7 +310,7 @@ impl Storage {
         Self {
             progress: storage_path("progress.json").ok(),
             subjects: storage_path("subjects.json").ok(),
-            config: buttons::config_dir(),
+            config: config::config_dir(),
         }
     }
 }
@@ -348,6 +370,7 @@ struct TuiApp {
     buttons: Vec<Button>,
     /// Study with flashcards that the user grades instead of typing answers.
     anki: bool,
+    keys: Keymap,
     /// Whether the flashcard shows its answer.
     is_card_revealed: bool,
 }
@@ -370,10 +393,10 @@ impl TuiApp {
             Some(Err(err)) => error = Some(format!("Could not read the stored progress: {err}")),
             None => {}
         }
-        let mut config = buttons::Config::default();
+        let mut config = config::Config::default();
         if let Some(dir) = storage.config.as_deref() {
             let problems;
-            (config, problems) = buttons::load(dir);
+            (config, problems) = config::load(dir);
             if !problems.is_empty() && error.is_none() {
                 error = Some(format!(
                     "Some settings were skipped: {}",
@@ -381,9 +404,10 @@ impl TuiApp {
                 ));
             }
         }
-        let status = stored_token
-            .as_ref()
-            .map(|_| "Press Enter to sign in with the saved token.".to_string());
+        let status = stored_token.as_ref().map(|_| {
+            let submit = config.keys.first(Action::Submit);
+            format!("Press {submit} to sign in with the saved token.")
+        });
         Self {
             client: None,
             session: 0,
@@ -428,6 +452,7 @@ impl TuiApp {
             force_quit: false,
             buttons: config.buttons,
             anki: config.anki,
+            keys: config.keys,
             is_card_revealed: false,
         }
     }
@@ -790,17 +815,20 @@ impl TuiApp {
     }
 
     fn handle_login_key(&mut self, key: KeyEvent) {
+        if self.keys.is(Action::Back, &key) {
+            self.should_quit = true;
+            return;
+        }
+        if self.keys.is(Action::Submit, &key) {
+            self.login();
+            return;
+        }
+        if self.keys.is(Action::Clear, &key) {
+            self.token_input.clear();
+            self.error = None;
+            return;
+        }
         match key.code {
-            KeyCode::Esc => self.should_quit = true,
-            KeyCode::Enter => self.login(),
-            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.token_input.clear();
-                self.error = None;
-            }
-            KeyCode::Delete => {
-                self.token_input.clear();
-                self.error = None;
-            }
             KeyCode::Backspace => {
                 self.token_input.pop();
                 self.error = None;
@@ -818,71 +846,68 @@ impl TuiApp {
     }
 
     fn handle_menu_key(&mut self, key: KeyEvent) {
-        match key.code {
-            KeyCode::Char('q') | KeyCode::Esc => self.should_quit = true,
-            KeyCode::Char('t') if self.sending.is_some() => {
-                self.error = Some("Still sending. Try again in a moment.".to_string());
+        let is = |action| self.keys.is(action, &key);
+        if is(Action::Quit) || is(Action::Back) {
+            self.should_quit = true;
+        } else if is(Action::Logout) && self.sending.is_some() {
+            self.error = Some("Still sending. Try again in a moment.".to_string());
+        } else if is(Action::Logout) {
+            if let Err(err) = delete_stored_token() {
+                self.error = Some(format!("Could not delete saved token: {err}"));
+                return;
             }
-            KeyCode::Char('t') => {
-                if let Err(err) = delete_stored_token() {
-                    self.error = Some(format!("Could not delete saved token: {err}"));
-                    return;
+            self.client = None;
+            self.stored_token = None;
+            self.session += 1;
+            self.is_syncing = false;
+            self.is_verified = false;
+            self.token_input.clear();
+            self.error = None;
+            self.status = Some(match self.unsent() {
+                0 => "Logged out. Saved token removed.".to_string(),
+                count => {
+                    format!("Logged out. {count} unsent changes are kept until you sign in again.")
                 }
-                self.client = None;
-                self.stored_token = None;
-                self.session += 1;
-                self.is_syncing = false;
-                self.is_verified = false;
-                self.token_input.clear();
-                self.error = None;
-                self.status = Some(match self.unsent() {
-                    0 => "Logged out. Saved token removed.".to_string(),
-                    count => format!(
-                        "Logged out. {count} unsent changes are kept until you sign in again."
-                    ),
-                });
-                self.screen = Screen::Login;
-            }
-            KeyCode::Char('r') => self.start_all_reviews(),
-            KeyCode::Char('l') => self.open_limit_prompt(SessionMode::Lessons),
-            KeyCode::Char('e') => {
-                self.error = None;
-                self.status = None;
-                self.screen = Screen::ExtraStudy;
-            }
-            _ => {}
+            });
+            self.screen = Screen::Login;
+        } else if is(Action::Reviews) {
+            self.start_all_reviews();
+        } else if is(Action::Lessons) {
+            self.open_limit_prompt(SessionMode::Lessons);
+        } else if is(Action::ExtraStudy) {
+            self.error = None;
+            self.status = None;
+            self.screen = Screen::ExtraStudy;
         }
     }
 
     fn handle_extra_study_key(&mut self, key: KeyEvent) {
-        match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => {
-                self.error = None;
-                self.screen = Screen::Menu;
-            }
-            KeyCode::Char(character) => {
-                let kind = ExtraStudy::ALL
-                    .into_iter()
-                    .find(|kind| kind.key() == character);
-                if let Some(kind) = kind {
-                    self.start_extra_study(kind);
-                }
-            }
-            _ => {}
+        if self.keys.is(Action::Back, &key) || self.keys.is(Action::Quit, &key) {
+            self.error = None;
+            self.screen = Screen::Menu;
+            return;
+        }
+        let kind = ExtraStudy::ALL
+            .into_iter()
+            .find(|kind| self.keys.is(kind.action(), &key));
+        if let Some(kind) = kind {
+            self.start_extra_study(kind);
         }
     }
 
     fn handle_limit_key(&mut self, key: KeyEvent, mode: SessionMode) {
+        if self.keys.is(Action::Back, &key) {
+            self.error = None;
+            self.screen = Screen::Menu;
+            return;
+        }
+        if self.keys.is(Action::Submit, &key) {
+            let available = self.available_count(mode);
+            let limit = self.limit_input.parse().unwrap_or(available.min(10));
+            self.start_session(mode, limit.clamp(1, available.max(1)));
+            return;
+        }
         match key.code {
-            KeyCode::Esc => {
-                self.error = None;
-                self.screen = Screen::Menu;
-            }
-            KeyCode::Enter => {
-                let available = self.available_count(mode);
-                let limit = self.limit_input.parse().unwrap_or(available.min(10));
-                self.start_session(mode, limit.clamp(1, available.max(1)));
-            }
             KeyCode::Backspace => {
                 self.limit_input.pop();
             }
@@ -895,21 +920,22 @@ impl TuiApp {
     }
 
     fn handle_lesson_study_key(&mut self, key: KeyEvent) {
-        match key.code {
-            KeyCode::Char('q') | KeyCode::Esc => self.screen = Screen::Menu,
-            KeyCode::Right | KeyCode::Char('n') => self.move_lesson_study(1),
-            KeyCode::Left | KeyCode::Char('p') => self.move_lesson_study(-1),
-            KeyCode::Enter => {
-                self.subject_index = 0;
-                self.question = Question::Meaning;
-                self.answer_input.clear();
-                self.feedback = None;
-                self.is_card_revealed = false;
-                self.screen = Screen::LessonQuiz;
-            }
-            _ => {
-                self.press_button(key, true);
-            }
+        let is = |action| self.keys.is(action, &key);
+        if is(Action::Back) || is(Action::Quit) {
+            self.screen = Screen::Menu;
+        } else if is(Action::Next) {
+            self.move_lesson_study(1);
+        } else if is(Action::Previous) {
+            self.move_lesson_study(-1);
+        } else if is(Action::Quiz) {
+            self.subject_index = 0;
+            self.question = Question::Meaning;
+            self.answer_input.clear();
+            self.feedback = None;
+            self.is_card_revealed = false;
+            self.screen = Screen::LessonQuiz;
+        } else {
+            self.press_button(key, true);
         }
     }
 
@@ -940,14 +966,10 @@ impl TuiApp {
             return;
         }
         if self.feedback.is_some() {
-            match key.code {
-                KeyCode::Enter => self.resolve_lesson_feedback(),
-                KeyCode::Char('a') => self.accept_feedback_answer(false),
-                KeyCode::Char('s') => self.accept_feedback_answer(true),
-                KeyCode::Char('d') => self.ask_again_later(),
-                _ => {
-                    self.press_button(key, true);
-                }
+            if self.keys.is(Action::Continue, &key) {
+                self.resolve_lesson_feedback();
+            } else {
+                self.handle_feedback_key(key);
             }
             return;
         }
@@ -961,14 +983,10 @@ impl TuiApp {
             return;
         }
         if self.feedback.is_some() {
-            match key.code {
-                KeyCode::Enter => self.resolve_review_feedback(),
-                KeyCode::Char('a') => self.accept_feedback_answer(false),
-                KeyCode::Char('s') => self.accept_feedback_answer(true),
-                KeyCode::Char('d') => self.ask_again_later(),
-                _ => {
-                    self.press_button(key, true);
-                }
+            if self.keys.is(Action::Continue, &key) {
+                self.resolve_review_feedback();
+            } else {
+                self.handle_feedback_key(key);
             }
             return;
         }
@@ -982,14 +1000,10 @@ impl TuiApp {
             return;
         }
         if self.feedback.is_some() {
-            match key.code {
-                KeyCode::Enter => self.resolve_extra_study_feedback(),
-                KeyCode::Char('a') => self.accept_feedback_answer(false),
-                KeyCode::Char('s') => self.accept_feedback_answer(true),
-                KeyCode::Char('d') => self.ask_again_later(),
-                _ => {
-                    self.press_button(key, true);
-                }
+            if self.keys.is(Action::Continue, &key) {
+                self.resolve_extra_study_feedback();
+            } else {
+                self.handle_feedback_key(key);
             }
             return;
         }
@@ -997,44 +1011,58 @@ impl TuiApp {
         self.handle_answer_key(key, SessionMode::ExtraStudy);
     }
 
-    /// Space or Enter shows the answer, then 1 says it was not known, and Space, Enter or 2 to 4
-    /// that it was, like Anki's Again and Hard, Good or Easy.
+    /// The keys for a wrong answer, other than going on.
+    fn handle_feedback_key(&mut self, key: KeyEvent) {
+        if self.keys.is(Action::Accept, &key) {
+            self.accept_feedback_answer(false);
+        } else if self.keys.is(Action::Synonym, &key) {
+            self.accept_feedback_answer(true);
+        } else if self.keys.is(Action::Later, &key) {
+            self.ask_again_later();
+        } else {
+            self.press_button(key, true);
+        }
+    }
+
+    /// One key shows the answer, then others say that it was not known, or that it was, like
+    /// Anki's Again and Hard, Good or Easy.
     fn handle_card_key(&mut self, key: KeyEvent, mode: SessionMode) {
-        match key.code {
-            KeyCode::Esc => {
-                self.is_card_revealed = false;
-                self.screen = Screen::Menu;
-            }
-            KeyCode::Enter | KeyCode::Char(' ') if !self.is_card_revealed => {
-                self.error = None;
-                self.status = None;
-                self.is_card_revealed = true;
-            }
-            KeyCode::Char('1') if self.is_card_revealed => self.grade_card(false, mode),
-            KeyCode::Enter | KeyCode::Char(' ' | '2' | '3' | '4') if self.is_card_revealed => {
-                self.grade_card(true, mode)
-            }
-            _ => {
-                self.press_button(key, true);
-            }
+        let is = |action| self.keys.is(action, &key);
+        if is(Action::Back) {
+            self.is_card_revealed = false;
+            self.screen = Screen::Menu;
+        } else if !self.is_card_revealed && is(Action::AnkiShow) {
+            self.error = None;
+            self.status = None;
+            self.is_card_revealed = true;
+        } else if self.is_card_revealed && is(Action::AnkiAgain) {
+            self.grade_card(false, mode);
+        } else if self.is_card_revealed && is(Action::AnkiGood) {
+            self.grade_card(true, mode);
+        } else {
+            self.press_button(key, true);
         }
     }
 
     fn handle_done_key(&mut self, key: KeyEvent) {
-        match key.code {
-            KeyCode::Char('q') | KeyCode::Esc => self.should_quit = true,
-            KeyCode::Enter => self.screen = Screen::Menu,
-            _ => {}
+        if self.keys.is(Action::Quit, &key) || self.keys.is(Action::Back, &key) {
+            self.should_quit = true;
+        } else if self.keys.is(Action::Continue, &key) {
+            self.screen = Screen::Menu;
         }
     }
 
     fn handle_answer_key(&mut self, key: KeyEvent, mode: SessionMode) {
+        if self.keys.is(Action::Back, &key) {
+            self.answer_hint = None;
+            self.screen = Screen::Menu;
+            return;
+        }
+        if self.keys.is(Action::Submit, &key) {
+            self.grade_answer(mode);
+            return;
+        }
         match key.code {
-            KeyCode::Esc => {
-                self.answer_hint = None;
-                self.screen = Screen::Menu;
-            }
-            KeyCode::Enter => self.grade_answer(mode),
             KeyCode::Backspace => {
                 self.answer_hint = None;
                 self.answer_input.pop();
@@ -1670,7 +1698,7 @@ impl TuiApp {
             .characters()
             .unwrap_or(&subject.data.slug)
             .to_string();
-        match buttons::run(button, &word, self.event_sender.clone()) {
+        match config::run(button, &word, self.event_sender.clone()) {
             Ok(()) => {
                 self.error = None;
                 self.status = Some(format!("{}: ran with {word}.", button.key));
@@ -1748,7 +1776,12 @@ impl TuiApp {
         self.render_status_panel(
             frame,
             chunks[3],
-            "Enter signs in. Ctrl+U or Delete clears the field. Esc quits.",
+            &format!(
+                "{} signs in. {} clears the field. {} quits.",
+                self.keys.all(Action::Submit),
+                self.keys.all(Action::Clear),
+                self.keys.all(Action::Back)
+            ),
         );
     }
 
@@ -1778,7 +1811,14 @@ impl TuiApp {
         ]))
         .block(
             Block::default()
-                .title_bottom(" r: reviews  l: lessons  e: extra study  t: log out  q: quit ")
+                .title_bottom(format!(
+                    " {}: reviews  {}: lessons  {}: extra study  {}: log out  {}: quit ",
+                    self.keys.first(Action::Reviews),
+                    self.keys.first(Action::Lessons),
+                    self.keys.first(Action::ExtraStudy),
+                    self.keys.first(Action::Logout),
+                    self.keys.first(Action::Quit)
+                ))
                 .borders(Borders::ALL),
         );
         frame.render_widget(header, chunks[0]);
@@ -1791,7 +1831,7 @@ impl TuiApp {
         let lessons = stat_card(
             "Lessons",
             self.available_count(SessionMode::Lessons),
-            "Press l",
+            &format!("Press {}", self.keys.first(Action::Lessons)),
             Color::Green,
         );
         frame.render_widget(lessons, cards[0]);
@@ -1799,7 +1839,7 @@ impl TuiApp {
         let reviews = stat_card(
             "Reviews",
             self.available_count(SessionMode::Reviews),
-            "Press r",
+            &format!("Press {}", self.keys.first(Action::Reviews)),
             Color::Magenta,
         );
         frame.render_widget(reviews, cards[1]);
@@ -1880,7 +1920,12 @@ impl TuiApp {
             .block(Block::default().title("Session size").borders(Borders::ALL));
         frame.render_widget(input, chunks[2]);
 
-        self.render_status_panel(frame, chunks[3], "Enter starts. Esc returns to menu.");
+        let hint = format!(
+            "{} starts. {} returns to menu.",
+            self.keys.all(Action::Submit),
+            self.keys.all(Action::Back)
+        );
+        self.render_status_panel(frame, chunks[3], &hint);
     }
 
     fn render_extra_study(&self, frame: &mut Frame) {
@@ -1910,7 +1955,7 @@ impl TuiApp {
         for kind in ExtraStudy::ALL {
             lines.push(Line::from(vec![
                 Span::styled(
-                    format!("{}  ", kind.key()),
+                    format!("{}  ", self.keys.all(kind.action())),
                     Style::default().fg(Color::Cyan),
                 ),
                 Span::styled(
@@ -1931,7 +1976,10 @@ impl TuiApp {
             .block(Block::default().borders(Borders::LEFT | Borders::RIGHT | Borders::BOTTOM));
         frame.render_widget(choices, chunks[1]);
 
-        let fallback = format!("1-3 starts up to {EXTRA_STUDY_SIZE} items. Esc returns to menu.");
+        let fallback = format!(
+            "Each starts up to {EXTRA_STUDY_SIZE} items. {} returns to menu.",
+            self.keys.all(Action::Back)
+        );
         self.render_status_panel(frame, chunks[2], &fallback);
     }
 
@@ -1998,7 +2046,13 @@ impl TuiApp {
         self.render_status_panel(
             frame,
             chunks[2],
-            "Left/p previous. Right/n next. Enter starts the quiz. Esc returns to menu.",
+            &format!(
+                "{} previous. {} next. {} starts the quiz. {} returns to menu.",
+                self.keys.all(Action::Previous),
+                self.keys.all(Action::Next),
+                self.keys.all(Action::Quiz),
+                self.keys.all(Action::Back)
+            ),
         );
     }
 
@@ -2029,14 +2083,13 @@ impl TuiApp {
             .split(outer);
 
         frame.render_widget(header, chunks[0]);
-        let hint = if self.is_offline {
-            format!(
-                "Esc returns to menu. Ctrl+C quits.{}",
-                self.connection_label()
-            )
-        } else {
-            "Esc returns to menu. Ctrl+C quits.".to_string()
-        };
+        let mut hint = format!(
+            "{} returns to menu. Ctrl+C quits.",
+            self.keys.all(Action::Back)
+        );
+        if self.is_offline {
+            hint.push_str(&self.connection_label());
+        }
         if self.anki {
             self.render_card(frame, subject, chunks[1]);
             self.render_status_panel(frame, chunks[2], &hint);
@@ -2064,7 +2117,7 @@ impl TuiApp {
             ..chunks[1]
         };
         frame.render_widget(Clear, area);
-        render_feedback(frame, area, feedback, self.streak);
+        render_feedback(frame, area, feedback, self.streak, &self.keys);
         if shows_status {
             self.render_status_panel(frame, chunks[2], &hint);
         }
@@ -2103,7 +2156,10 @@ impl TuiApp {
                 .block(
                     Block::default()
                         .title("Card")
-                        .title_bottom(" Space: show answer ")
+                        .title_bottom(format!(
+                            " {}: show answer ",
+                            self.keys.first(Action::AnkiShow)
+                        ))
                         .borders(Borders::ALL),
                 );
             frame.render_widget(prompt, area);
@@ -2150,7 +2206,11 @@ impl TuiApp {
             .block(
                 Block::default()
                     .title("Answer")
-                    .title_bottom(" 1: again  Space: good ")
+                    .title_bottom(format!(
+                        " {}: again  {}: good ",
+                        self.keys.first(Action::AnkiAgain),
+                        self.keys.first(Action::AnkiGood)
+                    ))
                     .borders(Borders::ALL),
             );
         frame.render_widget(answer, area);
@@ -2185,7 +2245,11 @@ impl TuiApp {
             lines.push(Line::from(status.as_str()));
         }
         lines.push(Line::from(""));
-        lines.push(Line::from("Enter returns to menu. q quits."));
+        lines.push(Line::from(format!(
+            "{} returns to menu. {} quits.",
+            self.keys.all(Action::Continue),
+            self.keys.all(Action::Quit)
+        )));
 
         let panel = Paragraph::new(lines)
             .alignment(Alignment::Center)
@@ -3071,7 +3135,13 @@ fn storage_path(name: &str) -> io::Result<PathBuf> {
     ))
 }
 
-fn render_feedback(frame: &mut Frame, area: Rect, feedback: &Feedback, streak: usize) {
+fn render_feedback(
+    frame: &mut Frame,
+    area: Rect,
+    feedback: &Feedback,
+    streak: usize,
+    keys: &Keymap,
+) {
     let (mut title, color) = match (feedback.correct, feedback.typo_accepted) {
         (true, true) => (
             "Correct - typo accepted".to_string(),
@@ -3088,11 +3158,20 @@ fn render_feedback(frame: &mut Frame, area: Rect, feedback: &Feedback, streak: u
     }
     let style = Style::default().fg(color).add_modifier(Modifier::Bold);
 
+    let next = keys.first(Action::Continue);
     let keys = match (feedback.correct, feedback.question) {
-        (true, _) => " Enter: continue ",
-        _ if feedback.typed.trim().is_empty() => " Enter: next  d: later ",
-        (false, Question::Reading) => " Enter: next  a: accept  d: later ",
-        (false, Question::Meaning) => " Enter: next  a: accept  s: synonym  d: later ",
+        (true, _) => format!(" {next}: continue "),
+        (false, question) => {
+            let mut hint = format!(" {next}: next  ");
+            if !feedback.typed.trim().is_empty() {
+                hint.push_str(&format!("{}: accept  ", keys.first(Action::Accept)));
+                if question == Question::Meaning {
+                    hint.push_str(&format!("{}: synonym  ", keys.first(Action::Synonym)));
+                }
+            }
+            hint.push_str(&format!("{}: later ", keys.first(Action::Later)));
+            hint
+        }
     };
     let mut block = Block::default()
         .title(Line::styled(format!(" {title} "), style))
@@ -3994,6 +4073,41 @@ mod tests {
         assert_eq!(app.screen, Screen::Done(SessionMode::Lessons));
         let started = [(2, ChangeKind::StartLesson), (1, ChangeKind::StartLesson)];
         assert_eq!(changes(&app), started);
+    }
+
+    #[test]
+    fn keys_can_be_changed_in_conf_files() {
+        let dir = std::env::temp_dir().join(format!("wkt-app-keys-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let conf = "anki = 1\nanki_show = j\nanki_again = k\nanki_good = l, F2\nback = q";
+        fs::write(dir.join("keys.conf"), conf).unwrap();
+        let storage = Storage {
+            config: Some(dir.clone()),
+            ..Storage::default()
+        };
+        let mut app = TuiApp::new(None, storage);
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(app.error.is_none(), "{:?}", app.error);
+        app.subjects = app_reviewing_two().subjects;
+        app.screen = Screen::ReviewQuiz;
+
+        // The usual keys do nothing.
+        press(&mut app, KeyCode::Char(' '));
+        assert!(!app.is_card_revealed);
+        let drawn = draw(&app, 80, 24);
+        assert!(drawn.contains("j: show answer"));
+        assert!(drawn.contains("q returns to menu"));
+        press(&mut app, KeyCode::Char('j'));
+        assert!(draw(&app, 80, 24).contains("k: again  l: good"));
+        press(&mut app, KeyCode::Char('k'));
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::F(2));
+        assert_eq!(app.screen, Screen::Done(SessionMode::Reviews));
+        assert_eq!((app.correct_answers, app.total_answers), (1, 2));
+
+        app.screen = Screen::ExtraStudy;
+        press(&mut app, KeyCode::Char('q'));
+        assert_eq!(app.screen, Screen::Menu);
     }
 
     #[test]

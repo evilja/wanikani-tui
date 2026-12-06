@@ -30,6 +30,7 @@ After a successful login, the token is saved locally so you do not need to paste
 - Review sessions with everything available, saving results as soon as you answer and sending them to WaniKani in the background
 - [Buttons](#buttons) that run your own shell commands with the word that is shown
 - [Anki mode](#anki-mode) to grade yourself on flashcards instead of typing answers
+- [Keys](#keys) that you can change, all listed with `wanikani --lsconf`
 - [Extra study](#extra-study) to practice recent lessons, recent mistakes or burned items without changing their SRS stages
 - A local copy of all subjects and your progress, so sessions start without downloading anything and work [offline](#offline)
 - Romaji-to-kana conversion in reading prompts while typing
@@ -76,7 +77,7 @@ sh = goldendict
 
 - `button` starts a button, and `sh` is the command it runs. A file can have several buttons, and lines starting with `#` are skipped.
 - `sh` can be any program or shell command. A program with its arguments, such as `goldendict` or `mpv --volume=50`, gets the word as its last argument. A command with shell syntax (`$`, `;`, `|`, `&`, `<`, `>`, parentheses or backquotes) runs as `sh -c '<sh>' wkt <word>`, so the word is `$1` and it goes wherever you put `"$1"`. Radicals without characters use their name. It needs `sh`, so on Windows only with something like Git Bash on the `PATH`.
-- Keys are a character, `F1` to `F12`, or either with `ctrl+` or `alt+` in front, such as `alt+j` or `ctrl+alt+k`.
+- Keys are a character, `Space`, `F1` to `F12`, or any of them with `ctrl+` or `alt+` in front, such as `alt+j` or `ctrl+alt+k`.
 - Keys with `ctrl+` or `alt+`, and `F1` to `F12`, work while the item is shown, even while typing an answer. Plain characters would be typed, so they work only on the lesson pages and after answering, and never in place of the app's own keys. Some terminals send `ctrl+h`, `ctrl+i`, `ctrl+j` and `ctrl+m` as other keys, so `alt+` is safer.
 - What the command prints is hidden, so it does not cover the app. If it fails, the last line it wrote to stderr is shown.
 - Buttons are read when the app starts. Problems in the files are shown on the login screen.
@@ -89,10 +90,12 @@ Add this line to a `*.conf` file in `~/.config/wkt` to study with flashcards ins
 anki = 1
 ```
 
-Each item is one card that asks for its meaning and reading at once. `Space` or `Enter` shows the answer, then grade yourself:
+Each item is one card that asks for its meaning and reading at once. `Space` or `Enter` shows the answer, then grade yourself (these are the default [keys](#keys)):
 
 - `1` (Again): you did not know it. In reviews it counts as a wrong answer, which WaniKani's SRS treats like a single mistake. Lessons and extra study show the card again at the end of the session.
 - `Space`, `Enter`, `2`, `3` or `4` (Hard, Good or Easy): you knew it.
+
+They are the `anki_show`, `anki_again` and `anki_good` keys, so you can change them, such as to `anki_again = 1, n`.
 
 Your synonyms are shown with the meanings, and plain-character buttons work at any time, as nothing is typed. If several files set `anki`, the last one by name wins. It is read when the app starts.
 
@@ -107,17 +110,36 @@ The forecast comes from your assignments, so it includes everything you did on W
 
 ## Keys
 
-- `r`: start all available reviews from the main menu
-- `l`: start lessons from the main menu
-- `e`: open extra study from the main menu, then `1`, `2` or `3` to choose what to practice
-- `t`: log out and remove the saved token
-- `Right` or `n`: next item on the lesson study screen
-- `Left` or `p`: previous item on the lesson study screen
-- `Enter`: submit the current screen/input; on the lesson study screen, start the whole batch quiz
-- `a`: accept an incorrect answer for the current session
-- `s`: add an incorrect meaning answer as a synonym and accept it
-- `d`: discard an incorrect answer and ask the item again at the end of the session
-- In [Anki mode](#anki-mode), `Space` or `Enter` shows the answer, then `1` grades it as not known and `Space`, `Enter`, `2`, `3` or `4` as known
-- `Ctrl+U` or `Delete`: clear the token field on the login screen
-- `Esc`: return to the menu or quit from login
+All keys can be changed in the same `*.conf` files as [buttons](#buttons), by setting what a key does to a list of keys separated by commas:
+
+```ini
+next = Right, n, j
+previous = Left, p, k
+anki_again = 1, n
+```
+
+`wanikani --lsconf` (or `cargo run -- --lsconf`) lists every setting with what it does and its current value, in a form you can copy into a `.conf` file, and reports problems in the files. Keys are a character, `F1` to `F12`, `Space`, `Enter`, `Esc`, `Tab`, `Backspace`, `Delete`, `Left`, `Right`, `Up` or `Down`, with `ctrl+` or `alt+` in front if you like. A later file wins, and a key that would do two things on one screen is reported on the login screen. A key you set for answering screens should not be a character, or it could not be typed.
+
+The defaults:
+
+- `r` (`reviews`): start all available reviews from the main menu
+- `l` (`lessons`): start lessons from the main menu
+- `e` (`extra_study`): open extra study from the main menu, then `1`, `2` or `3` (`recent_lessons`, `recent_mistakes`, `burned`) to choose what to practice
+- `t` (`logout`): log out and remove the saved token
+- `q` (`quit`): quit from the menu and the end of a session, or leave lessons and extra study
+- `Right` or `n` (`next`): next item on the lesson study screen
+- `Left` or `p` (`previous`): previous item on the lesson study screen
+- `Enter` (`quiz`): start the quiz on the lesson study screen
+- `Enter` (`submit`): sign in, start lessons, or check an answer
+- `Enter` (`continue`): go on after an answer, or to the menu at the end of a session
+- `a` (`accept`): accept an incorrect answer for the current session
+- `s` (`synonym`): add an incorrect meaning answer as a synonym and accept it
+- `d` (`later`): discard an incorrect answer and ask the item again at the end of the session
+- In [Anki mode](#anki-mode), `Space` or `Enter` (`anki_show`) shows the answer, then `1` (`anki_again`) grades it as not known and `Space`, `Enter`, `2`, `3` or `4` (`anki_good`) as known
+- `Ctrl+U` or `Delete` (`clear`): clear the token field on the login screen
+- `Esc` (`back`): return to the menu, or quit from the login, the menu and the end of a session
+
+These cannot be changed:
+
+- `Backspace`: delete the last character typed
 - `Ctrl+C`: quit after sending; press it again to send the rest next time

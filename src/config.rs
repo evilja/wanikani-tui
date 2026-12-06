@@ -1,17 +1,18 @@
-//! Settings in `*.conf` files: buttons that run a shell command with the subject that is shown,
-//! and whether to study with flashcards instead of typing answers.
+//! Settings in `*.conf` files: whether to study with flashcards, the app's keys, and buttons that
+//! run a shell command with the subject that is shown.
 //!
 //! ```text
+//! anki = 1
+//! anki_again = 1, n
+//!
 //! # Look the word up on Jisho.
 //! button = alt+j
 //! sh = open "https://jisho.org/search/$1"
-//!
-//! anki = 1
 //! ```
 //!
 //! The command runs as `sh -c <sh> wkt <word>`, so the word is `$1`.
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -29,6 +30,214 @@ pub struct Config {
     pub buttons: Vec<Button>,
     /// Show the answer and let the user grade it, like Anki, instead of asking for it to be typed.
     pub anki: bool,
+    pub keys: Keymap,
+}
+
+/// What a key does in the app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Submit,
+    Back,
+    Clear,
+    Quit,
+    Reviews,
+    Lessons,
+    ExtraStudy,
+    Logout,
+    RecentLessons,
+    RecentMistakes,
+    Burned,
+    Next,
+    Previous,
+    Quiz,
+    Continue,
+    Accept,
+    Synonym,
+    Later,
+    AnkiShow,
+    AnkiAgain,
+    AnkiGood,
+}
+
+use Action::*;
+
+/// The actions that share a screen, where a key can only do one of them.
+const SCREENS: [&[Action]; 9] = [
+    &[Submit, Back, Clear],
+    &[Submit, Back],
+    &[Back, Quit, Reviews, Lessons, ExtraStudy, Logout],
+    &[Back, Quit, RecentLessons, RecentMistakes, Burned],
+    &[Back, Quit, Next, Previous, Quiz],
+    &[Continue, Accept, Synonym, Later],
+    &[Back, AnkiShow],
+    &[Back, AnkiAgain, AnkiGood],
+    &[Back, Quit, Continue],
+];
+
+impl Action {
+    pub const ALL: [Action; 21] = [
+        Submit,
+        Back,
+        Clear,
+        Quit,
+        Reviews,
+        Lessons,
+        ExtraStudy,
+        Logout,
+        RecentLessons,
+        RecentMistakes,
+        Burned,
+        Next,
+        Previous,
+        Quiz,
+        Continue,
+        Accept,
+        Synonym,
+        Later,
+        AnkiShow,
+        AnkiAgain,
+        AnkiGood,
+    ];
+
+    /// The setting for its keys.
+    pub fn name(self) -> &'static str {
+        match self {
+            Submit => "submit",
+            Back => "back",
+            Clear => "clear",
+            Quit => "quit",
+            Reviews => "reviews",
+            Lessons => "lessons",
+            ExtraStudy => "extra_study",
+            Logout => "logout",
+            RecentLessons => "recent_lessons",
+            RecentMistakes => "recent_mistakes",
+            Burned => "burned",
+            Next => "next",
+            Previous => "previous",
+            Quiz => "quiz",
+            Continue => "continue",
+            Accept => "accept",
+            Synonym => "synonym",
+            Later => "later",
+            AnkiShow => "anki_show",
+            AnkiAgain => "anki_again",
+            AnkiGood => "anki_good",
+        }
+    }
+
+    fn defaults(self) -> &'static str {
+        match self {
+            Submit => "Enter",
+            Back => "Esc",
+            Clear => "Ctrl+U, Delete",
+            Quit => "q",
+            Reviews => "r",
+            Lessons => "l",
+            ExtraStudy => "e",
+            Logout => "t",
+            RecentLessons => "1",
+            RecentMistakes => "2",
+            Burned => "3",
+            Next => "Right, n",
+            Previous => "Left, p",
+            Quiz => "Enter",
+            Continue => "Enter",
+            Accept => "a",
+            Synonym => "s",
+            Later => "d",
+            AnkiShow => "Space, Enter",
+            AnkiAgain => "1",
+            // Like Anki, where 2 to 4 are Hard, Good and Easy.
+            AnkiGood => "Space, Enter, 2, 3, 4",
+        }
+    }
+
+    fn description(self) -> &'static str {
+        match self {
+            Submit => "Signs in, starts lessons, or checks an answer.",
+            Back => "Returns to the menu. Quits from the login, the menu and the end of a session.",
+            Clear => "Clears the token on the login screen.",
+            Quit => "Quits from the menu and the end of a session. Leaves lessons and extra study.",
+            Reviews => "Starts all available reviews from the menu.",
+            Lessons => "Starts lessons from the menu.",
+            ExtraStudy => "Opens extra study from the menu.",
+            Logout => "Logs out and removes the saved token, from the menu.",
+            RecentLessons => "Practices recent lessons in extra study.",
+            RecentMistakes => "Practices recent mistakes in extra study.",
+            Burned => "Practices burned items in extra study.",
+            Next => "Shows the next lesson.",
+            Previous => "Shows the previous lesson.",
+            Quiz => "Starts the quiz on the lessons.",
+            Continue => "Goes on after an answer, and to the menu at the end of a session.",
+            Accept => "Accepts a wrong answer for the session.",
+            Synonym => "Adds a wrong meaning as a synonym and accepts it.",
+            Later => "Discards a wrong answer and asks the item again at the end.",
+            AnkiShow => "Shows the answer in Anki mode.",
+            AnkiAgain => "Grades the card as not known in Anki mode.",
+            AnkiGood => "Grades the card as known in Anki mode.",
+        }
+    }
+
+    fn named(name: &str) -> Option<Action> {
+        Action::ALL.into_iter().find(|action| action.name() == name)
+    }
+}
+
+/// The keys of each action, with at least one each.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Keymap(Vec<Vec<Key>>);
+
+impl Default for Keymap {
+    fn default() -> Self {
+        let keys = Action::ALL.map(|action| parse_keys(action.name(), action.defaults()));
+        Keymap(keys.into_iter().map(Result::unwrap).collect())
+    }
+}
+
+impl Keymap {
+    pub fn keys(&self, action: Action) -> &[Key] {
+        &self.0[action as usize]
+    }
+
+    /// Whether `event` is one of the keys of `action`.
+    pub fn is(&self, action: Action, event: &KeyEvent) -> bool {
+        self.keys(action).iter().any(|key| key.matches(event))
+    }
+
+    /// The first key of `action`, for short hints.
+    pub fn first(&self, action: Action) -> Key {
+        self.keys(action)[0]
+    }
+
+    /// All keys of `action`, such as "Right/n".
+    pub fn all(&self, action: Action) -> String {
+        let names: Vec<String> = self.keys(action).iter().map(Key::to_string).collect();
+        names.join("/")
+    }
+
+    /// Keys that would do two things on the same screen.
+    fn conflicts(&self) -> Vec<String> {
+        let mut problems = Vec::new();
+        for screen in SCREENS {
+            for (index, &first) in screen.iter().enumerate() {
+                for &second in &screen[index + 1..] {
+                    // Both leave the screens they share.
+                    if (first, second) == (Back, Quit) {
+                        continue;
+                    }
+                    for key in self.keys(first) {
+                        let problem =
+                            format!("{key} is both {} and {}", first.name(), second.name());
+                        if self.keys(second).contains(key) && !problems.contains(&problem) {
+                            problems.push(problem);
+                        }
+                    }
+                }
+            }
+        }
+        problems
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -44,8 +253,29 @@ pub struct Key {
     alt: bool,
 }
 
+/// Keys with names, other than `F1` to `F12`. Only Space can be a button, as the others are the
+/// app's own or move the cursor.
+const NAMED_KEYS: [(&str, KeyCode); 10] = [
+    ("Space", KeyCode::Char(' ')),
+    ("Enter", KeyCode::Enter),
+    ("Esc", KeyCode::Esc),
+    ("Tab", KeyCode::Tab),
+    ("Backspace", KeyCode::Backspace),
+    ("Delete", KeyCode::Delete),
+    ("Left", KeyCode::Left),
+    ("Right", KeyCode::Right),
+    ("Up", KeyCode::Up),
+    ("Down", KeyCode::Down),
+];
+
 impl Key {
+    /// Reads a button's key.
     fn parse(text: &str) -> Result<Key, String> {
+        Self::parse_with(text, false)
+    }
+
+    /// Reads a key, which may have any name if `allows_names`.
+    fn parse_with(text: &str, allows_names: bool) -> Result<Key, String> {
         let mut key = Key {
             code: KeyCode::F(0),
             ctrl: false,
@@ -63,9 +293,14 @@ impl Key {
             }
             rest = &rest[rest.find('+').unwrap_or(0) + 1..];
         }
+        let named = NAMED_KEYS
+            .iter()
+            .take(if allows_names { NAMED_KEYS.len() } else { 1 })
+            .find(|(name, _)| name.eq_ignore_ascii_case(rest));
         let mut characters = rest.chars();
-        key.code = match (characters.next(), characters.next()) {
-            (Some(character), None) => KeyCode::Char(if key.ctrl {
+        key.code = match (named, characters.next(), characters.next()) {
+            (Some(&(_, code)), _, _) => code,
+            (None, Some(character), None) => KeyCode::Char(if key.ctrl {
                 character.to_ascii_lowercase()
             } else {
                 character
@@ -108,6 +343,9 @@ impl fmt::Display for Key {
         if self.alt {
             formatter.write_str("Alt+")?;
         }
+        if let Some((name, _)) = NAMED_KEYS.iter().find(|(_, code)| *code == self.code) {
+            return formatter.write_str(name);
+        }
         match self.code {
             KeyCode::Char(character) if self.ctrl => {
                 write!(formatter, "{}", character.to_ascii_uppercase())
@@ -131,8 +369,8 @@ pub fn config_dir() -> Option<PathBuf> {
     Some(config.join("wkt"))
 }
 
-/// Reads the `*.conf` files of `dir`, in the order of their names, so a later file's `anki` wins.
-/// Returns what could be read, and what was wrong with the rest.
+/// Reads the `*.conf` files of `dir`, in the order of their names, so a later file's settings
+/// win. Returns what could be read, and what was wrong with the rest.
 pub fn load(dir: &Path) -> (Config, Vec<String>) {
     let mut paths: Vec<PathBuf> = match fs::read_dir(dir) {
         Ok(entries) => entries
@@ -169,11 +407,73 @@ pub fn load(dir: &Path) -> (Config, Vec<String>) {
                     }
                 }
                 config.anki = parsed.anki.unwrap_or(config.anki);
+                for (action, keys) in parsed.keys {
+                    config.keys.0[action as usize] = keys;
+                }
             }
             Err(error) => problems.push(format!("{name}: {error}")),
         }
     }
+    problems.extend(config.keys.conflicts());
+    // Buttons that cannot be typed are checked before the app's keys.
+    for button in config
+        .buttons
+        .iter()
+        .filter(|button| !button.key.is_typed())
+    {
+        for action in Action::ALL {
+            if config.keys.keys(action).contains(&button.key) {
+                problems.push(format!(
+                    "{} is both a button and {}, so it is the button",
+                    button.key,
+                    action.name()
+                ));
+            }
+        }
+    }
     (config, problems)
+}
+
+/// The settings as they are, in the form of a `.conf` file.
+pub fn list(config: &Config) -> String {
+    let mut text = String::new();
+    let line = |text: &mut String, comment: &str, setting: String| {
+        let _ = writeln!(text, "# {comment}\n{setting}\n");
+    };
+    line(
+        &mut text,
+        "Shows the answer to grade yourself instead of typing it, like Anki. 1 or 0.",
+        format!("anki = {}", u8::from(config.anki)),
+    );
+    let _ = writeln!(
+        text,
+        "# Keys, separated by commas: a character, F1 to F12, or Space, Enter, Esc, Tab,\n\
+         # Backspace, Delete, Left, Right, Up or Down, with ctrl+ or alt+ in front if you like.\n\
+         # Ctrl+C always quits.\n"
+    );
+    for action in Action::ALL {
+        let keys: Vec<String> = config
+            .keys
+            .keys(action)
+            .iter()
+            .map(Key::to_string)
+            .collect();
+        line(
+            &mut text,
+            action.description(),
+            format!("{} = {}", action.name(), keys.join(", ")),
+        );
+    }
+    if !config.buttons.is_empty() {
+        let _ = writeln!(
+            text,
+            "# Buttons that run a command with the word that is shown."
+        );
+        for button in &config.buttons {
+            let _ = writeln!(text, "button = {}\nsh = {}", button.key, button.sh);
+        }
+    }
+    text.trim_end().to_string()
 }
 
 /// What one file sets.
@@ -181,6 +481,20 @@ pub fn load(dir: &Path) -> (Config, Vec<String>) {
 struct Parsed {
     buttons: Vec<Button>,
     anki: Option<bool>,
+    keys: Vec<(Action, Vec<Key>)>,
+}
+
+/// Reads keys separated by commas or spaces, such as `Space, Enter, 2`.
+fn parse_keys(name: &str, text: &str) -> Result<Vec<Key>, String> {
+    let keys = text
+        .split(|character: char| character == ',' || character.is_whitespace())
+        .filter(|key| !key.is_empty())
+        .map(|key| Key::parse_with(key, true))
+        .collect::<Result<Vec<Key>, String>>()?;
+    if keys.is_empty() {
+        return Err(format!("{name} has no keys"));
+    }
+    Ok(keys)
 }
 
 fn parse_switch(text: &str) -> Result<bool, String> {
@@ -224,7 +538,13 @@ fn parse(text: &str) -> Result<Parsed, String> {
                 None => return Err(at("sh comes before a button".to_string())),
             },
             "anki" => parsed.anki = Some(parse_switch(value).map_err(at)?),
-            other => return Err(at(format!("unknown setting \"{other}\""))),
+            other => match Action::named(other) {
+                Some(action) => {
+                    let keys = parse_keys(other, value).map_err(at)?;
+                    parsed.keys.push((action, keys));
+                }
+                None => return Err(at(format!("unknown setting \"{other}\""))),
+            },
         }
     }
     finish(current, buttons)?;
@@ -388,9 +708,127 @@ mod tests {
             ("key = j", "line 1: unknown setting \"key\""),
             ("button j", "line 1: expected \"name = value\""),
             ("anki = maybe", "line 1: expected 1 or 0, not \"maybe\""),
+            ("anki_good = ,", "line 1: anki_good has no keys"),
+            ("anki_again = 1 escape", "line 1: unknown key \"escape\""),
+            ("button = Esc\nsh = a", "line 1: unknown key \"Esc\""),
         ] {
             assert_eq!(parse(text), Err(error.to_string()), "{text}");
         }
+    }
+
+    fn names(keys: &[Key]) -> Vec<String> {
+        keys.iter().map(Key::to_string).collect()
+    }
+
+    #[test]
+    fn keys_are_set_as_lists() {
+        let text =
+            "anki_show = space\nanki_again = 1, n  F2\nlater = Enter,alt+y\nback = ctrl+alt+Left";
+        let parsed = parse(text).unwrap();
+        let keys: Vec<(Action, Vec<String>)> = parsed
+            .keys
+            .iter()
+            .map(|(action, keys)| (*action, names(keys)))
+            .collect();
+        let expected = [
+            (AnkiShow, vec!["Space"]),
+            (AnkiAgain, vec!["1", "n", "F2"]),
+            (Later, vec!["Enter", "Alt+y"]),
+            (Back, vec!["Ctrl+Alt+Left"]),
+        ];
+        let expected: Vec<(Action, Vec<String>)> = expected
+            .into_iter()
+            .map(|(action, keys)| (action, keys.into_iter().map(String::from).collect()))
+            .collect();
+        assert_eq!(keys, expected);
+        assert!(
+            Key::parse_with("enter", true)
+                .unwrap()
+                .matches(&key(KeyCode::Enter, KeyModifiers::NONE))
+        );
+        // Every key reads back as it is written.
+        for action in Action::ALL {
+            let written = names(Keymap::default().keys(action)).join(", ");
+            assert_eq!(
+                parse_keys("", &written).unwrap(),
+                Keymap::default().keys(action)
+            );
+        }
+    }
+
+    #[test]
+    fn the_defaults_are_the_usual_keys() {
+        let keys = Keymap::default();
+        assert_eq!(names(keys.keys(AnkiShow)), ["Space", "Enter"]);
+        assert_eq!(
+            names(keys.keys(AnkiGood)),
+            ["Space", "Enter", "2", "3", "4"]
+        );
+        assert_eq!(names(keys.keys(Clear)), ["Ctrl+U", "Delete"]);
+        assert_eq!(keys.all(Next), "Right/n");
+        assert_eq!(keys.first(Previous).to_string(), "Left");
+        assert!(keys.is(Clear, &key(KeyCode::Char('U'), KeyModifiers::CONTROL)));
+        assert!(!keys.is(Clear, &key(KeyCode::Char('u'), KeyModifiers::NONE)));
+        assert!(keys.conflicts().is_empty());
+        // Buttons cannot take the app's named keys.
+        assert!(Key::parse("enter").is_err());
+        assert!(Key::parse("space").is_ok());
+    }
+
+    #[test]
+    fn keys_that_are_taken_are_reported() {
+        let dir = std::env::temp_dir().join(format!("wkt-keys-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.conf"), "anki_again = 2\naccept = s").unwrap();
+        fs::write(
+            dir.join("b.conf"),
+            "anki_again = 3, F5\nbutton = F5\nsh = a",
+        )
+        .unwrap();
+        let (config, problems) = load(&dir);
+        fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(names(config.keys.keys(AnkiAgain)), ["3", "F5"]);
+        assert_eq!(config.keys.keys(AnkiShow), Keymap::default().keys(AnkiShow));
+        assert_eq!(
+            problems,
+            [
+                "s is both accept and synonym",
+                "3 is both anki_again and anki_good",
+                "F5 is both a button and anki_again, so it is the button",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_list_can_be_read_back() {
+        let mut config = Config {
+            anki: true,
+            ..Config::default()
+        };
+        config.keys.0[Later as usize] = vec![Key::parse_with("alt+d", true).unwrap()];
+        config.buttons.push(Button {
+            key: Key::parse("F5").unwrap(),
+            sh: "goldendict".to_string(),
+        });
+        let listed = list(&config);
+        println!("{listed}");
+        assert!(listed.contains(
+            "# Grades the card as known in Anki mode.\nanki_good = Space, Enter, 2, 3, 4"
+        ));
+        for action in Action::ALL {
+            assert!(listed.contains(&format!("\n{} = ", action.name())));
+        }
+        let parsed = parse(&listed).unwrap();
+        assert_eq!(parsed.anki, Some(true));
+        assert_eq!(parsed.buttons, config.buttons);
+        assert_eq!(parsed.keys.len(), Action::ALL.len());
+        assert!(
+            parsed
+                .keys
+                .iter()
+                .all(|(action, keys)| keys == config.keys.keys(*action))
+        );
     }
 
     #[test]
