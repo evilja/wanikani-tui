@@ -2122,6 +2122,14 @@ impl TuiApp {
                 Span::raw(subject.accepted_readings().join(", ")),
             ]));
         }
+        // The pixel art cannot be copied, so the characters are written as text as well.
+        if let Some(characters) = subject.characters() {
+            lines.push(Line::default());
+            lines.push(Line::styled(
+                characters,
+                Style::default().add_modifier(Modifier::Bold),
+            ));
+        }
         // Like feedback, the answer covers part of the subject if it needs the room.
         let inner_width = usize::from(area.width.saturating_sub(2)).max(1);
         let rows: usize = lines
@@ -2136,12 +2144,18 @@ impl TuiApp {
             ..area
         };
         frame.render_widget(Clear, area);
-        let answer = Paragraph::new(lines).wrap().block(
-            Block::default()
-                .title("Answer")
-                .title_bottom(" 1: again  Space: good ")
-                .borders(Borders::ALL),
-        );
+        // In the middle of the room there is.
+        let spare = usize::from(area.height.saturating_sub(2)).saturating_sub(rows);
+        lines.splice(0..0, vec![Line::default(); spare / 2]);
+        let answer = Paragraph::new(lines)
+            .wrap()
+            .alignment(Alignment::Center)
+            .block(
+                Block::default()
+                    .title("Answer")
+                    .title_bottom(" 1: again  Space: good ")
+                    .borders(Borders::ALL),
+            );
         frame.render_widget(answer, area);
     }
 
@@ -3949,6 +3963,15 @@ mod tests {
         assert!(drawn.contains("Meaning: Reincarnation"));
         assert!(drawn.contains("Reading: り"));
         assert!(drawn.contains("1: again  Space: good"));
+        // In the middle, with the characters as text below.
+        let rows: Vec<&str> = drawn.lines().collect();
+        let meaning = rows
+            .iter()
+            .position(|row| row.contains("Meaning:"))
+            .unwrap();
+        let indent = |row: &str| row.len() - row.trim_start_matches([' ', '│']).len();
+        assert!(indent(rows[meaning]) > 20, "{}", rows[meaning]);
+        assert_eq!(rows[meaning + 3].trim_matches([' ', '│']), "輪");
         press(&mut app, KeyCode::Char('1'));
         press(&mut app, KeyCode::Enter);
         press(&mut app, KeyCode::Enter);
