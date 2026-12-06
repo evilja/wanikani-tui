@@ -2144,9 +2144,6 @@ impl TuiApp {
             ..area
         };
         frame.render_widget(Clear, area);
-        // In the middle of the room there is.
-        let spare = usize::from(area.height.saturating_sub(2)).saturating_sub(rows);
-        lines.splice(0..0, vec![Line::default(); spare / 2]);
         let answer = Paragraph::new(lines)
             .wrap()
             .alignment(Alignment::Center)
