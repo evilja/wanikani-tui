@@ -464,11 +464,20 @@ pub fn list(config: &Config) -> String {
             format!("{} = {}", action.name(), keys.join(", ")),
         );
     }
-    if !config.buttons.is_empty() {
+    let _ = writeln!(
+        text,
+        "# Buttons run a command with the word that is shown. There can be any number of them.\n\
+         # button: the key that runs it, like the keys above but without the named keys other\n\
+         #   than Space. Characters work only while nothing is typed.\n\
+         # sh: the command, after its button. A program gets the word as its last argument, and\n\
+         #   a command with shell syntax ($ ; | & < > ( ) `) runs with sh -c, the word as $1.\n"
+    );
+    if config.buttons.is_empty() {
         let _ = writeln!(
             text,
-            "# Buttons that run a command with the word that is shown."
+            "# button = alt+j\n# sh = open \"https://jisho.org/search/$1\""
         );
+    } else {
         for button in &config.buttons {
             let _ = writeln!(text, "button = {}\nsh = {}", button.key, button.sh);
         }
@@ -811,8 +820,14 @@ mod tests {
             key: Key::parse("F5").unwrap(),
             sh: "goldendict".to_string(),
         });
+        let empty = list(&Config::default());
+        assert!(empty.contains("# sh: the command"));
+        assert!(empty.contains("# button = alt+j\n# sh = open"));
+        assert!(parse(&empty).unwrap().buttons.is_empty());
         let listed = list(&config);
         println!("{listed}");
+        assert!(listed.contains("# button: the key"));
+        assert!(!listed.contains("# button = alt+j"));
         assert!(listed.contains(
             "# Grades the card as known in Anki mode.\nanki_good = Space, Enter, 2, 3, 4"
         ));
