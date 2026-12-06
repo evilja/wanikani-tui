@@ -29,6 +29,7 @@ After a successful login, the token is saved locally so you do not need to paste
 - Lesson sessions with subject meanings, readings, and mnemonics
 - Review sessions with everything available, saving results as soon as you answer and sending them to WaniKani in the background
 - [Buttons](#buttons) that run your own shell commands with the word that is shown
+- [Anki mode](#anki-mode) to grade yourself on flashcards instead of typing answers
 - [Extra study](#extra-study) to practice recent lessons, recent mistakes or burned items without changing their SRS stages
 - A local copy of all subjects and your progress, so sessions start without downloading anything and work [offline](#offline)
 - Romaji-to-kana conversion in reading prompts while typing
@@ -80,6 +81,21 @@ sh = goldendict
 - What the command prints is hidden, so it does not cover the app. If it fails, the last line it wrote to stderr is shown.
 - Buttons are read when the app starts. Problems in the files are shown on the login screen.
 
+## Anki mode
+
+Add this line to a `*.conf` file in `~/.config/wkt` to study with flashcards instead of typing answers, and set it to `0` (or remove it) to type them again:
+
+```ini
+anki = 1
+```
+
+Each item is one card that asks for its meaning and reading at once. `Space` or `Enter` shows the answer, then grade yourself:
+
+- `1` (Again): you did not know it. In reviews it counts as a wrong answer, which WaniKani's SRS treats like a single mistake. Lessons and extra study show the card again at the end of the session.
+- `Space`, `Enter`, `2`, `3` or `4` (Hard, Good or Easy): you knew it.
+
+Your synonyms are shown with the meanings, and plain-character buttons work at any time, as nothing is typed. If several files set `anki`, the last one by name wins. It is read when the app starts.
+
 ## Statistics
 
 The forecast comes from your assignments, so it includes everything you did on WaniKani's website. Its API does not report past reviews, streaks or mistakes, so the other widgets count what you did in this app, starting with the version that introduced them:
@@ -101,6 +117,7 @@ The forecast comes from your assignments, so it includes everything you did on W
 - `a`: accept an incorrect answer for the current session
 - `s`: add an incorrect meaning answer as a synonym and accept it
 - `d`: discard an incorrect answer and ask the item again at the end of the session
+- In [Anki mode](#anki-mode), `Space` or `Enter` shows the answer, then `1` grades it as not known and `Space`, `Enter`, `2`, `3` or `4` as known
 - `Ctrl+U` or `Delete`: clear the token field on the login screen
 - `Esc`: return to the menu or quit from login
 - `Ctrl+C`: quit after sending; press it again to send the rest next time

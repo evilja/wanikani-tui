@@ -1,9 +1,12 @@
-//! Buttons that run a shell command with the subject that is shown, configured in `*.conf` files:
+//! Settings in `*.conf` files: buttons that run a shell command with the subject that is shown,
+//! and whether to study with flashcards instead of typing answers.
 //!
 //! ```text
 //! # Look the word up on Jisho.
 //! button = alt+j
 //! sh = open "https://jisho.org/search/$1"
+//!
+//! anki = 1
 //! ```
 //!
 //! The command runs as `sh -c <sh> wkt <word>`, so the word is `$1`.
@@ -19,6 +22,14 @@ use std::thread;
 use crate::keys::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::background::Event;
+
+/// What the `*.conf` files set.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Config {
+    pub buttons: Vec<Button>,
+    /// Show the answer and let the user grade it, like Anki, instead of asking for it to be typed.
+    pub anki: bool,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Button {
@@ -120,9 +131,9 @@ pub fn config_dir() -> Option<PathBuf> {
     Some(config.join("wkt"))
 }
 
-/// Reads the buttons in the `*.conf` files of `dir`, in the order of their names. Returns what
-/// could be read, and what was wrong with the rest.
-pub fn load(dir: &Path) -> (Vec<Button>, Vec<String>) {
+/// Reads the `*.conf` files of `dir`, in the order of their names, so a later file's `anki` wins.
+/// Returns what could be read, and what was wrong with the rest.
+pub fn load(dir: &Path) -> (Config, Vec<String>) {
     let mut paths: Vec<PathBuf> = match fs::read_dir(dir) {
         Ok(entries) => entries
             .filter_map(|entry| Some(entry.ok()?.path()))
@@ -132,11 +143,16 @@ pub fn load(dir: &Path) -> (Vec<Button>, Vec<String>) {
             })
             .collect(),
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Default::default(),
-        Err(error) => return (Vec::new(), vec![format!("{}: {error}", dir.display())]),
+        Err(error) => {
+            return (
+                Config::default(),
+                vec![format!("{}: {error}", dir.display())],
+            );
+        }
     };
     paths.sort();
 
-    let mut buttons: Vec<Button> = Vec::new();
+    let mut config = Config::default();
     let mut problems = Vec::new();
     for path in paths {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -145,22 +161,39 @@ pub fn load(dir: &Path) -> (Vec<Button>, Vec<String>) {
             .and_then(|text| parse(&text));
         match parsed {
             Ok(parsed) => {
-                for button in parsed {
-                    if buttons.iter().any(|known| known.key == button.key) {
+                for button in parsed.buttons {
+                    if config.buttons.iter().any(|known| known.key == button.key) {
                         problems.push(format!("{name}: {} is set more than once", button.key));
                     } else {
-                        buttons.push(button);
+                        config.buttons.push(button);
                     }
                 }
+                config.anki = parsed.anki.unwrap_or(config.anki);
             }
             Err(error) => problems.push(format!("{name}: {error}")),
         }
     }
-    (buttons, problems)
+    (config, problems)
 }
 
-fn parse(text: &str) -> Result<Vec<Button>, String> {
-    let mut buttons = Vec::new();
+/// What one file sets.
+#[derive(Debug, Default, PartialEq)]
+struct Parsed {
+    buttons: Vec<Button>,
+    anki: Option<bool>,
+}
+
+fn parse_switch(text: &str) -> Result<bool, String> {
+    match text.to_ascii_lowercase().as_str() {
+        "1" | "on" | "yes" | "true" => Ok(true),
+        "0" | "off" | "no" | "false" => Ok(false),
+        _ => Err(format!("expected 1 or 0, not \"{text}\"")),
+    }
+}
+
+fn parse(text: &str) -> Result<Parsed, String> {
+    let mut parsed = Parsed::default();
+    let buttons = &mut parsed.buttons;
     let mut current: Option<(Key, Option<String>)> = None;
     let finish = |current: Option<(Key, Option<String>)>, buttons: &mut Vec<Button>| {
         if let Some((key, sh)) = current {
@@ -181,7 +214,7 @@ fn parse(text: &str) -> Result<Vec<Button>, String> {
         let value = value.trim();
         match name.trim() {
             "button" => {
-                finish(current.take(), &mut buttons)?;
+                finish(current.take(), buttons)?;
                 current = Some((Key::parse(value).map_err(at)?, None));
             }
             "sh" => match &mut current {
@@ -190,11 +223,12 @@ fn parse(text: &str) -> Result<Vec<Button>, String> {
                 Some((key, Some(_))) => return Err(at(format!("button {key} has two sh"))),
                 None => return Err(at("sh comes before a button".to_string())),
             },
+            "anki" => parsed.anki = Some(parse_switch(value).map_err(at)?),
             other => return Err(at(format!("unknown setting \"{other}\""))),
         }
     }
-    finish(current, &mut buttons)?;
-    Ok(buttons)
+    finish(current, buttons)?;
+    Ok(parsed)
 }
 
 /// The shell command for `sh`. A program with arguments gets the word as its last argument, and
@@ -304,7 +338,7 @@ mod tests {
             button = x
             sh = true
         ";
-        let buttons = parse(text).unwrap();
+        let buttons = parse(text).unwrap().buttons;
         let keys: Vec<String> = buttons
             .iter()
             .map(|button| button.key.to_string())
@@ -353,6 +387,7 @@ mod tests {
             ("button = f13\nsh = a", "line 1: unknown key \"f13\""),
             ("key = j", "line 1: unknown setting \"key\""),
             ("button j", "line 1: expected \"name = value\""),
+            ("anki = maybe", "line 1: expected 1 or 0, not \"maybe\""),
         ] {
             assert_eq!(parse(text), Err(error.to_string()), "{text}");
         }
@@ -362,14 +397,20 @@ mod tests {
     fn buttons_are_loaded_from_conf_files() {
         let dir = std::env::temp_dir().join(format!("wkt-buttons-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("a.conf"), "button = j\nsh = a").unwrap();
+        fs::write(dir.join("a.conf"), "button = j\nsh = a\nanki = 0").unwrap();
         fs::write(dir.join("b.conf"), "button = j\nsh = b\nbutton = k\nsh = c").unwrap();
         fs::write(dir.join("c.conf"), "button = l").unwrap();
-        fs::write(dir.join("notes.txt"), "not a button").unwrap();
-        let (buttons, problems) = load(&dir);
+        fs::write(dir.join("d.conf"), "anki = 1").unwrap();
+        fs::write(dir.join("notes.txt"), "not a button\nanki = 0").unwrap();
+        let (config, problems) = load(&dir);
         fs::remove_dir_all(&dir).unwrap();
 
-        let commands: Vec<&str> = buttons.iter().map(|button| button.sh.as_str()).collect();
+        assert!(config.anki);
+        let commands: Vec<&str> = config
+            .buttons
+            .iter()
+            .map(|button| button.sh.as_str())
+            .collect();
         assert_eq!(commands, ["a", "c"]);
         assert_eq!(
             problems,
@@ -378,7 +419,7 @@ mod tests {
                 "c.conf: button l has no sh"
             ]
         );
-        assert_eq!(load(&dir.join("missing")), (Vec::new(), Vec::new()));
+        assert_eq!(load(&dir.join("missing")), (Config::default(), Vec::new()));
     }
 
     #[test]

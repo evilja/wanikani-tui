@@ -279,8 +279,8 @@ fn srs_stage_color(stage: u64) -> Color {
 struct Storage {
     progress: Option<PathBuf>,
     subjects: Option<PathBuf>,
-    /// The folder with the `*.conf` files of buttons.
-    buttons: Option<PathBuf>,
+    /// The folder with the `*.conf` files of settings and buttons.
+    config: Option<PathBuf>,
 }
 
 impl Storage {
@@ -288,7 +288,7 @@ impl Storage {
         Self {
             progress: storage_path("progress.json").ok(),
             subjects: storage_path("subjects.json").ok(),
-            buttons: buttons::config_dir(),
+            config: buttons::config_dir(),
         }
     }
 }
@@ -346,6 +346,10 @@ struct TuiApp {
     force_quit: bool,
     /// Run a command with the subject that is shown.
     buttons: Vec<Button>,
+    /// Study with flashcards that the user grades instead of typing answers.
+    anki: bool,
+    /// Whether the flashcard shows its answer.
+    is_card_revealed: bool,
 }
 
 impl TuiApp {
@@ -366,13 +370,13 @@ impl TuiApp {
             Some(Err(err)) => error = Some(format!("Could not read the stored progress: {err}")),
             None => {}
         }
-        let mut buttons = Vec::new();
-        if let Some(dir) = storage.buttons.as_deref() {
+        let mut config = buttons::Config::default();
+        if let Some(dir) = storage.config.as_deref() {
             let problems;
-            (buttons, problems) = buttons::load(dir);
+            (config, problems) = buttons::load(dir);
             if !problems.is_empty() && error.is_none() {
                 error = Some(format!(
-                    "Some buttons were skipped: {}",
+                    "Some settings were skipped: {}",
                     problems.join("; ")
                 ));
             }
@@ -422,7 +426,9 @@ impl TuiApp {
             event_sender,
             should_quit: false,
             force_quit: false,
-            buttons,
+            buttons: config.buttons,
+            anki: config.anki,
+            is_card_revealed: false,
         }
     }
 
@@ -898,6 +904,7 @@ impl TuiApp {
                 self.question = Question::Meaning;
                 self.answer_input.clear();
                 self.feedback = None;
+                self.is_card_revealed = false;
                 self.screen = Screen::LessonQuiz;
             }
             _ => {
@@ -928,6 +935,10 @@ impl TuiApp {
     }
 
     fn handle_lesson_quiz_key(&mut self, key: KeyEvent) {
+        if self.anki {
+            self.handle_card_key(key, SessionMode::Lessons);
+            return;
+        }
         if self.feedback.is_some() {
             match key.code {
                 KeyCode::Enter => self.resolve_lesson_feedback(),
@@ -945,6 +956,10 @@ impl TuiApp {
     }
 
     fn handle_review_quiz_key(&mut self, key: KeyEvent) {
+        if self.anki {
+            self.handle_card_key(key, SessionMode::Reviews);
+            return;
+        }
         if self.feedback.is_some() {
             match key.code {
                 KeyCode::Enter => self.resolve_review_feedback(),
@@ -962,6 +977,10 @@ impl TuiApp {
     }
 
     fn handle_extra_study_quiz_key(&mut self, key: KeyEvent) {
+        if self.anki {
+            self.handle_card_key(key, SessionMode::ExtraStudy);
+            return;
+        }
         if self.feedback.is_some() {
             match key.code {
                 KeyCode::Enter => self.resolve_extra_study_feedback(),
@@ -976,6 +995,29 @@ impl TuiApp {
         }
 
         self.handle_answer_key(key, SessionMode::ExtraStudy);
+    }
+
+    /// Space or Enter shows the answer, then 1 says it was not known, and Space, Enter or 2 to 4
+    /// that it was, like Anki's Again and Hard, Good or Easy.
+    fn handle_card_key(&mut self, key: KeyEvent, mode: SessionMode) {
+        match key.code {
+            KeyCode::Esc => {
+                self.is_card_revealed = false;
+                self.screen = Screen::Menu;
+            }
+            KeyCode::Enter | KeyCode::Char(' ') if !self.is_card_revealed => {
+                self.error = None;
+                self.status = None;
+                self.is_card_revealed = true;
+            }
+            KeyCode::Char('1') if self.is_card_revealed => self.grade_card(false, mode),
+            KeyCode::Enter | KeyCode::Char(' ' | '2' | '3' | '4') if self.is_card_revealed => {
+                self.grade_card(true, mode)
+            }
+            _ => {
+                self.press_button(key, true);
+            }
+        }
     }
 
     fn handle_done_key(&mut self, key: KeyEvent) {
@@ -1134,6 +1176,7 @@ impl TuiApp {
                 self.question = Question::Meaning;
                 self.answer_input.clear();
                 self.feedback = None;
+                self.is_card_revealed = false;
                 self.incorrect_meaning_answers = 0;
                 self.incorrect_reading_answers = 0;
                 self.postponed.clear();
@@ -1298,6 +1341,48 @@ impl TuiApp {
         // A wrong answer can still be accepted, and a saved review cannot be changed.
         if correct {
             self.save_result();
+        }
+    }
+
+    /// Grades the flashcard that is shown, which asks for the meaning and reading at once.
+    ///
+    /// In reviews an unknown card counts as a wrong meaning and reading, which WaniKani's SRS
+    /// treats like a single mistake. Lessons and extra study show it again at the end.
+    fn grade_card(&mut self, knew: bool, mode: SessionMode) {
+        let Some(subject) = self.current_subject() else {
+            return;
+        };
+        let has_reading_question = subject.has_reading_question();
+        self.is_card_revealed = false;
+        self.total_answers += 1;
+        if knew {
+            self.correct_answers += 1;
+            self.set_streak(self.streak + 1);
+        } else {
+            self.set_streak(0);
+        }
+
+        match mode {
+            SessionMode::Lessons | SessionMode::ExtraStudy if !knew => {
+                self.postpone_current(Question::Meaning);
+                return;
+            }
+            SessionMode::Lessons => self.start_current_assignment(),
+            SessionMode::Reviews => {
+                if !knew {
+                    self.incorrect_meaning_answers += 1;
+                    if has_reading_question {
+                        self.incorrect_reading_answers += 1;
+                    }
+                }
+                self.submit_current_review();
+            }
+            SessionMode::ExtraStudy => {}
+        }
+        self.subject_index += 1;
+        self.start_item();
+        if self.subject_index >= self.subjects.len() {
+            self.screen = Screen::Done(mode);
         }
     }
 
@@ -1952,6 +2037,11 @@ impl TuiApp {
         } else {
             "Esc returns to menu. Ctrl+C quits.".to_string()
         };
+        if self.anki {
+            self.render_card(frame, subject, chunks[1]);
+            self.render_status_panel(frame, chunks[2], &hint);
+            return;
+        }
         let Some(feedback) = self.feedback.as_ref() else {
             self.render_question(frame, chunks[1]);
             self.render_status_panel(frame, chunks[2], &hint);
@@ -1999,6 +2089,60 @@ impl TuiApp {
             .style(Style::default().fg(Color::Yellow))
             .block(block);
         frame.render_widget(input, area);
+    }
+
+    /// The back of the flashcard once it is revealed, and how to reveal it before that.
+    fn render_card(&self, frame: &mut Frame, subject: &ApiResource<SubjectData>, area: Rect) {
+        if !self.is_card_revealed {
+            let area = Rect {
+                height: ANSWER_HEIGHT.min(area.height),
+                ..area
+            };
+            let prompt = Paragraph::new("Recall the meaning and reading.")
+                .alignment(Alignment::Center)
+                .block(
+                    Block::default()
+                        .title("Card")
+                        .title_bottom(" Space: show answer ")
+                        .borders(Borders::ALL),
+                );
+            frame.render_widget(prompt, area);
+            return;
+        }
+
+        let mut meanings = subject.accepted_meanings();
+        meanings.extend(self.progress.meaning_synonyms(subject.id));
+        let mut lines = vec![Line::from(vec![
+            Span::styled("Meaning: ", Style::default().add_modifier(Modifier::Bold)),
+            Span::raw(meanings.join(", ")),
+        ])];
+        if subject.has_reading_question() {
+            lines.push(Line::from(vec![
+                Span::styled("Reading: ", Style::default().add_modifier(Modifier::Bold)),
+                Span::raw(subject.accepted_readings().join(", ")),
+            ]));
+        }
+        // Like feedback, the answer covers part of the subject if it needs the room.
+        let inner_width = usize::from(area.width.saturating_sub(2)).max(1);
+        let rows: usize = lines
+            .iter()
+            .map(|line| wrapped_rows(line, inner_width))
+            .sum();
+        let bottom = area.bottom();
+        let top = area.y.min(bottom.saturating_sub(rows as u16 + 2));
+        let area = Rect {
+            y: top,
+            height: bottom - top,
+            ..area
+        };
+        frame.render_widget(Clear, area);
+        let answer = Paragraph::new(lines).wrap().block(
+            Block::default()
+                .title("Answer")
+                .title_bottom(" 1: again  Space: good ")
+                .borders(Borders::ALL),
+        );
+        frame.render_widget(answer, area);
     }
 
     fn render_done(&self, frame: &mut Frame, mode: SessionMode) {
@@ -3784,6 +3928,54 @@ mod tests {
     }
 
     /// A client of a server that cannot be reached.
+    fn changes(app: &TuiApp) -> Vec<(u64, ChangeKind)> {
+        let changes = app.progress.changes().iter();
+        changes
+            .map(|change| (change.subject_id, change.kind.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn anki_mode_shows_the_answer_to_grade() {
+        let mut app = app_reviewing_two();
+        app.anki = true;
+        assert!(draw(&app, 80, 24).contains("Space: show answer"));
+        // Nothing is typed, and the card is not graded before it is shown.
+        press(&mut app, KeyCode::Char('1'));
+        assert!(!app.is_card_revealed && app.answer_input.is_empty());
+
+        press(&mut app, KeyCode::Char(' '));
+        let drawn = draw(&app, 80, 24);
+        assert!(drawn.contains("Meaning: Reincarnation"));
+        assert!(drawn.contains("Reading: り"));
+        assert!(drawn.contains("1: again  Space: good"));
+        press(&mut app, KeyCode::Char('1'));
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Enter);
+
+        assert_eq!(app.screen, Screen::Done(SessionMode::Reviews));
+        let review = |wrong| ChangeKind::Review {
+            incorrect_meaning_answers: wrong,
+            incorrect_reading_answers: wrong,
+        };
+        assert_eq!(changes(&app), [(1, review(1)), (2, review(0))]);
+        assert_eq!((app.correct_answers, app.total_answers), (1, 2));
+        assert_eq!((app.streak, app.best_streak), (1, 1));
+    }
+
+    #[test]
+    fn anki_mode_shows_unknown_lessons_again_at_the_end() {
+        let mut app = app_reviewing_two();
+        app.anki = true;
+        app.screen = Screen::LessonQuiz;
+        for key in [' ', '1', ' ', '3', ' ', '4'] {
+            press(&mut app, KeyCode::Char(key));
+        }
+        assert_eq!(app.screen, Screen::Done(SessionMode::Lessons));
+        let started = [(2, ChangeKind::StartLesson), (1, ChangeKind::StartLesson)];
+        assert_eq!(changes(&app), started);
+    }
+
     #[test]
     fn extra_study_asks_wrong_answers_again_and_saves_nothing() {
         let mut app = app_reviewing_two();
@@ -3952,7 +4144,7 @@ mod tests {
         let storage = || Storage {
             progress: Some(directory.join("progress.json")),
             subjects: None,
-            buttons: None,
+            config: None,
         };
         let mut app = TuiApp::new(None, storage());
         app.progress = progress();
@@ -4227,7 +4419,7 @@ mod tests {
         );
         fs::write(dir.join("look-up.conf"), conf).unwrap();
         let storage = Storage {
-            buttons: Some(dir.clone()),
+            config: Some(dir.clone()),
             ..Storage::default()
         };
         let mut app = TuiApp::new(None, storage);
