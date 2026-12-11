@@ -351,8 +351,10 @@ mod query {
             }
             let mut raw = saved;
             raw.c_lflag &= !(libc::ICANON | libc::ECHO);
+            // Reads wait up to a tenth of a second. poll() cannot be used, as it does not work on
+            // /dev/tty on macOS.
             raw.c_cc[libc::VMIN] = 0;
-            raw.c_cc[libc::VTIME] = 0;
+            raw.c_cc[libc::VTIME] = 1;
             // SAFETY: as above.
             unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) };
             let reply = exchange(&tty);
@@ -374,22 +376,16 @@ mod query {
                 {
                     break;
                 }
-                let left = deadline.saturating_duration_since(Instant::now());
-                let mut poll = libc::pollfd {
-                    fd: tty.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                // SAFETY: poll is one pollfd.
-                if left.is_zero()
-                    || unsafe { libc::poll(&mut poll, 1, left.as_millis() as i32) } <= 0
-                {
+                if Instant::now() >= deadline {
                     break;
                 }
                 let mut buffer = [0; 256];
                 match tty.read(&mut buffer) {
-                    Ok(0) | Err(_) => break,
+                    // Nothing yet.
+                    Ok(0) => {}
                     Ok(read) => reply.extend_from_slice(&buffer[..read]),
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
                 }
             }
             Some(String::from_utf8_lossy(&reply).into_owned())
