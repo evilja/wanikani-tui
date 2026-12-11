@@ -52,7 +52,10 @@ impl Graphics {
             return (None, None);
         }
         let answered_cell = reply.and_then(|reply| reply.cell);
-        if answered_cell.or_else(query::cell_from_window).is_none() {
+        if answered_cell
+            .or_else(|| query::cell_from_window(query::WINDOW_TRIES))
+            .is_none()
+        {
             let problem =
                 "sixel images are off, as the terminal does not say how large its cells are";
             return (None, Some(problem.to_string()));
@@ -77,7 +80,14 @@ impl Graphics {
     /// Decides what to draw once ncurses has drawn the screen. Returns the rows that ncurses must
     /// paint again to remove the picture that was shown.
     pub fn update(&mut self, placed: Option<Placed>, screen: (u16, u16)) -> Option<Rect> {
-        let cell = query::cell_from_window().or(self.answered_cell)?;
+        // Without an answer to fall back on, a size that is missing for a moment is worth waiting
+        // for.
+        let tries = if self.answered_cell.is_some() {
+            1
+        } else {
+            query::WINDOW_TRIES
+        };
+        let cell = query::cell_from_window(tries).or(self.answered_cell)?;
         self.update_with_cell(placed, screen, cell)
     }
 
@@ -310,6 +320,9 @@ mod query {
         Reply { has_sixel, cell }
     }
 
+    /// How many times to ask the window for its size in pixels when it does not say.
+    pub const WINDOW_TRIES: u32 = 5;
+
     #[cfg(unix)]
     pub use unix::{ask, cell_from_window};
 
@@ -319,7 +332,7 @@ mod query {
     }
 
     #[cfg(not(unix))]
-    pub fn cell_from_window() -> Option<(u16, u16)> {
+    pub fn cell_from_window(_tries: u32) -> Option<(u16, u16)> {
         None
     }
 
@@ -391,14 +404,36 @@ mod query {
             Some(String::from_utf8_lossy(&reply).into_owned())
         }
 
+        /// How long to wait before asking the window again.
+        const RETRY_WAIT: Duration = Duration::from_millis(20);
+
         /// The size of a cell from the size of the window in pixels, which follows changes in
-        /// the font size. Not every terminal knows it.
-        pub fn cell_from_window() -> Option<(u16, u16)> {
+        /// the font size. Not every terminal knows it, and one that does can leave it out for a
+        /// moment, such as just after the window opens or while it is resized, so this asks up
+        /// to `tries` times.
+        pub fn cell_from_window(tries: u32) -> Option<(u16, u16)> {
+            for attempt in 0..tries {
+                if attempt > 0 {
+                    std::thread::sleep(RETRY_WAIT);
+                }
+                if let Some(cell) = window_cell() {
+                    return Some(cell);
+                }
+            }
+            None
+        }
+
+        fn window_cell() -> Option<(u16, u16)> {
             // SAFETY: winsize is plain data that the ioctl fills in.
             let mut size: libc::winsize = unsafe { std::mem::zeroed() };
-            // SAFETY: TIOCGWINSZ writes a winsize.
-            if unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut size) } != 0 {
-                return None;
+            loop {
+                // SAFETY: TIOCGWINSZ writes a winsize.
+                if unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut size) } == 0 {
+                    break;
+                }
+                if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                    return None;
+                }
             }
             let cell = (
                 size.ws_xpixel.checked_div(size.ws_col)?,
