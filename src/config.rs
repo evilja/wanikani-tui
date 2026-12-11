@@ -1,8 +1,9 @@
-//! Settings in `*.conf` files: whether to study with flashcards, the app's keys, and buttons that
-//! run a shell command with the subject that is shown.
+//! Settings in `*.conf` files: whether to study with flashcards, how to draw subjects, the app's
+//! keys, and buttons that run a shell command with the subject that is shown.
 //!
 //! ```text
 //! anki = 1
+//! font = Hiragino Mincho ProN
 //! anki_again = 1, n
 //!
 //! # Look the word up on Jisho.
@@ -30,8 +31,34 @@ pub struct Config {
     pub buttons: Vec<Button>,
     /// Show the answer and let the user grade it, like Anki, instead of asking for it to be typed.
     pub anki: bool,
+    pub sixel: Sixel,
+    /// The font of sixel images, by name or path. `None` is Kuronuri, the pixel font.
+    pub font: Option<String>,
     pub keys: Keymap,
 }
+
+/// Whether to draw subjects as sixel images.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Sixel {
+    /// If the terminal says that it can show them.
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+impl fmt::Display for Sixel {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Sixel::Auto => "auto",
+            Sixel::On => "1",
+            Sixel::Off => "0",
+        })
+    }
+}
+
+/// The name of the font that is built in.
+const KURONURI: &str = "kuronuri";
 
 /// What a key does in the app.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -407,6 +434,8 @@ pub fn load(dir: &Path) -> (Config, Vec<String>) {
                     }
                 }
                 config.anki = parsed.anki.unwrap_or(config.anki);
+                config.sixel = parsed.sixel.unwrap_or(config.sixel);
+                config.font = parsed.font.unwrap_or(config.font);
                 for (action, keys) in parsed.keys {
                     config.keys.0[action as usize] = keys;
                 }
@@ -444,6 +473,18 @@ pub fn list(config: &Config) -> String {
         &mut text,
         "Shows the answer to grade yourself instead of typing it, like Anki. 1 or 0.",
         format!("anki = {}", u8::from(config.anki)),
+    );
+    line(
+        &mut text,
+        "Draws subjects as sixel images, if the terminal can show them. auto, 1 or 0.",
+        format!("sixel = {}", config.sixel),
+    );
+    line(
+        &mut text,
+        "The font of sixel images: kuronuri (the pixel font), a font's name, such as\n\
+         # Noto Serif JP or Hiragino Mincho ProN W6, or the path to a font file.\n\
+         # wanikani --lsfonts lists the fonts with Japanese characters.",
+        format!("font = {}", config.font.as_deref().unwrap_or(KURONURI)),
     );
     let _ = writeln!(
         text,
@@ -490,6 +531,8 @@ pub fn list(config: &Config) -> String {
 struct Parsed {
     buttons: Vec<Button>,
     anki: Option<bool>,
+    sixel: Option<Sixel>,
+    font: Option<Option<String>>,
     keys: Vec<(Action, Vec<Key>)>,
 }
 
@@ -547,6 +590,15 @@ fn parse(text: &str) -> Result<Parsed, String> {
                 None => return Err(at("sh comes before a button".to_string())),
             },
             "anki" => parsed.anki = Some(parse_switch(value).map_err(at)?),
+            "sixel" if value.eq_ignore_ascii_case("auto") => parsed.sixel = Some(Sixel::Auto),
+            "sixel" => {
+                let on = parse_switch(value)
+                    .map_err(|_| at(format!("expected auto, 1 or 0, not \"{value}\"")))?;
+                parsed.sixel = Some(if on { Sixel::On } else { Sixel::Off });
+            }
+            "font" if value.is_empty() => return Err(at("font is empty".to_string())),
+            "font" if value.eq_ignore_ascii_case(KURONURI) => parsed.font = Some(None),
+            "font" => parsed.font = Some(Some(value.to_string())),
             other => match Action::named(other) {
                 Some(action) => {
                     let keys = parse_keys(other, value).map_err(at)?;
@@ -717,6 +769,11 @@ mod tests {
             ("key = j", "line 1: unknown setting \"key\""),
             ("button j", "line 1: expected \"name = value\""),
             ("anki = maybe", "line 1: expected 1 or 0, not \"maybe\""),
+            (
+                "sixel = sometimes",
+                "line 1: expected auto, 1 or 0, not \"sometimes\"",
+            ),
+            ("font =", "line 1: font is empty"),
             ("anki_good = ,", "line 1: anki_good has no keys"),
             ("anki_again = 1 escape", "line 1: unknown key \"escape\""),
             ("button = Esc\nsh = a", "line 1: unknown key \"Esc\""),
@@ -813,6 +870,8 @@ mod tests {
     fn the_list_can_be_read_back() {
         let mut config = Config {
             anki: true,
+            sixel: Sixel::Off,
+            font: Some("Noto Serif JP".to_string()),
             ..Config::default()
         };
         config.keys.0[Later as usize] = vec![Key::parse_with("alt+d", true).unwrap()];
@@ -836,6 +895,11 @@ mod tests {
         }
         let parsed = parse(&listed).unwrap();
         assert_eq!(parsed.anki, Some(true));
+        assert_eq!(parsed.sixel, Some(Sixel::Off));
+        assert_eq!(parsed.font, Some(config.font.clone()));
+        let parsed_empty = parse(&empty).unwrap();
+        assert_eq!(parsed_empty.sixel, Some(Sixel::Auto));
+        assert_eq!(parsed_empty.font, Some(None));
         assert_eq!(parsed.buttons, config.buttons);
         assert_eq!(parsed.keys.len(), Action::ALL.len());
         assert!(

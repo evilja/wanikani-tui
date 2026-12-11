@@ -1,7 +1,8 @@
 //! The terminal, through ncurses. It runs tui_ir's instructions and reads keys.
 //!
 //! ncurses learns what the terminal can do from terminfo, such as fbterm's own color codes.
-//! Colors are given as the 256-color palette and reduced on terminals with fewer.
+//! Colors are given as the 256-color palette and reduced on terminals with fewer. Pictures are
+//! drawn as sixel images, after ncurses has drawn the rest.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -9,8 +10,9 @@ use std::time::Duration;
 use pancurses::{Input, Window};
 
 use crate::keys::{self, KeyCode, KeyEvent, KeyModifiers};
+use crate::sixel::Graphics;
 use crate::tui_ir::{ColorIntegerSize, Execute};
-use crate::ui::{Frame, Style};
+use crate::ui::{Frame, Rect, Style};
 
 /// ncurses keeps color pairs in attributes, which have room for 256 of them.
 const MAX_PAIRS: i16 = 255;
@@ -25,6 +27,8 @@ pub struct Terminal {
     max_pairs: i16,
     /// Color pairs by foreground and background, with -1 for the terminal's own color.
     pairs: HashMap<(i16, i16), i16>,
+    /// Draws pictures, on terminals that can show them.
+    pub graphics: Option<Graphics>,
 }
 
 impl Terminal {
@@ -50,6 +54,7 @@ impl Terminal {
             colors,
             max_pairs,
             pairs: HashMap::new(),
+            graphics: None,
         }
     }
 
@@ -59,9 +64,27 @@ impl Terminal {
     }
 
     /// Replaces what is shown with `frame`. ncurses sends only what changed.
-    pub fn draw(&mut self, frame: Frame) {
+    pub fn draw(&mut self, mut frame: Frame) {
+        let picture = frame.take_pictures().into_iter().next();
+        let size = self.size();
         self.window.erase();
+        if let Some(rows) = self
+            .graphics
+            .as_mut()
+            .and_then(|graphics| graphics.update(picture, size))
+        {
+            let rows = Rect {
+                height: rows.height.min(size.1.saturating_sub(rows.y)),
+                width: rows.width.min(size.0.saturating_sub(rows.x)),
+                ..rows
+            };
+            Graphics::erase(rows, &mut std::io::stdout().lock());
+            repaint(rows.y, rows.height);
+        }
         frame.draw::<Terminal, Terminal>(self);
+        if let Some(graphics) = self.graphics.as_mut() {
+            graphics.show(&mut std::io::stdout().lock());
+        }
     }
 
     /// Waits up to `timeout` for a key.
@@ -151,6 +174,16 @@ impl Execute<Terminal> for Terminal {
     }
 }
 
+/// Makes ncurses paint rows again at the next refresh, even where nothing changed, to remove an
+/// image from them.
+#[cfg(unix)]
+fn repaint(y: u16, count: u16) {
+    ncurses::wredrawln(ncurses::stdscr(), y.into(), count.into());
+}
+
+#[cfg(not(unix))]
+fn repaint(_y: u16, _count: u16) {}
+
 fn function_key(input: Input) -> Option<u8> {
     Some(match input {
         Input::KeyF1 => 1,
@@ -187,7 +220,7 @@ fn reduce(index: u8, colors: i32) -> i16 {
 }
 
 /// The usual colors of xterm's palette.
-fn rgb(index: u8) -> (u8, u8, u8) {
+pub fn rgb(index: u8) -> (u8, u8, u8) {
     const BASIC: [(u8, u8, u8); 16] = [
         (0, 0, 0),
         (205, 0, 0),

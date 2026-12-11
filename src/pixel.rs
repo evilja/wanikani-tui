@@ -5,6 +5,8 @@
 //! gaps, and may not match the color of backgrounds in translucent windows. Backgrounds always
 //! fill their cell, so in the largest font strokes are snapped to whole cells where possible. Smaller
 //! fonts have no room for that, so their pixels are drawn as they are.
+//!
+//! Terminals that show sixel images get the pixels themselves, scaled to the size of the cells.
 
 use crate::ui::{Color, Line, Modifier, Span, Style};
 
@@ -157,7 +159,13 @@ pub fn radical(slug: &str) -> Option<String> {
 ///
 /// All returned lines have the same width. Returns `None` if the text does not fit at all or
 /// contains a character the fonts lack, so the caller can show plain text instead.
+#[cfg(test)]
 pub fn render(text: &str, max_width: usize, max_height: usize) -> Option<Vec<Line>> {
+    render_lines(text, max_width, max_height).map(|(lines, _)| lines)
+}
+
+/// Like `render`, but also returns how many lines the text was split into.
+pub fn render_lines(text: &str, max_width: usize, max_height: usize) -> Option<(Vec<Line>, usize)> {
     if text.is_empty() {
         return None;
     }
@@ -169,7 +177,7 @@ pub fn render(text: &str, max_width: usize, max_height: usize) -> Option<Vec<Lin
         } else {
             exact(&bitmap)
         };
-        Some(cells.iter().map(|row| styled_line(row)).collect())
+        Some((cells.iter().map(|row| styled_line(row)).collect(), count))
     };
     FONTS[..FONTS.len() - 1]
         .iter()
@@ -182,6 +190,107 @@ pub fn render(text: &str, max_width: usize, max_height: usize) -> Option<Vec<Lin
 }
 
 type Bitmap = Vec<Vec<bool>>;
+
+/// How much of each pixel is inked, from 0 to 255.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Gray {
+    pub width: usize,
+    pub height: usize,
+    pub pixels: Vec<u8>,
+}
+
+impl Gray {
+    pub fn new(width: usize, height: usize) -> Self {
+        Self {
+            width,
+            height,
+            pixels: vec![0; width * height],
+        }
+    }
+
+    pub fn get(&self, x: usize, y: usize) -> u8 {
+        self.pixels[y * self.width + x]
+    }
+
+    /// Adds `coverage`, from 0 to 1, to a pixel if it is in the image.
+    pub fn add(&mut self, x: i64, y: i64, coverage: f32) {
+        if (0..self.width as i64).contains(&x) && (0..self.height as i64).contains(&y) {
+            let pixel = &mut self.pixels[y as usize * self.width + x as usize];
+            *pixel = (f32::from(*pixel) + coverage * 255.0).round().min(255.0) as u8;
+        }
+    }
+}
+
+/// Draws `text` on `lines` lines as an image of `width` by `height` pixels, as large as fits in
+/// `fit_width` by `fit_height` of its middle. Picks the most detailed font that needs no shrinking,
+/// and scales it by a whole number where that is close, to keep its pixels square and sharp.
+pub fn image(
+    text: &str,
+    lines: usize,
+    (width, height): (usize, usize),
+    (fit_width, fit_height): (usize, usize),
+) -> Option<Gray> {
+    let bitmaps: Vec<Bitmap> = FONTS
+        .iter()
+        .map(|font| draw_text(text, font, lines, usize::MAX, usize::MAX / 2))
+        .collect::<Option<_>>()?;
+    let scale = |bitmap: &Bitmap| {
+        let bitmap_width = bitmap.first().map_or(0, Vec::len).max(1);
+        let scale =
+            (fit_width as f32 / bitmap_width as f32).min(fit_height as f32 / bitmap.len() as f32);
+        if scale >= 1.0 && scale.floor() >= scale * 0.85 {
+            scale.floor()
+        } else {
+            scale
+        }
+    };
+    let bitmap = bitmaps
+        .iter()
+        .find(|bitmap| scale(bitmap) >= 1.0)
+        .unwrap_or(&bitmaps[0]);
+    let scale = scale(bitmap);
+    if scale.is_nan() || scale <= 0.0 {
+        return None;
+    }
+    Some(resample(bitmap, scale, width, height))
+}
+
+/// Scales a bitmap by `scale` into the middle of an image, by how much of each pixel it covers.
+fn resample(bitmap: &Bitmap, scale: f32, width: usize, height: usize) -> Gray {
+    let source_width = bitmap.first().map_or(0, Vec::len);
+    let left = (width as f32 - source_width as f32 * scale) / 2.0;
+    let top = (height as f32 - bitmap.len() as f32 * scale) / 2.0;
+    // Whole pixels at the edges, so that pixels scaled by a whole number stay sharp.
+    let (left, top) = (left.round(), top.round());
+    // The parts of the source pixels that an image pixel covers, on one axis.
+    let overlaps = |pixel: usize, start: f32, length: usize| {
+        let from = (pixel as f32 - start) / scale;
+        let to = from + 1.0 / scale;
+        let first = from.floor().max(0.0) as usize;
+        let last = (to.ceil().max(0.0) as usize).min(length);
+        (first..last)
+            .map(move |source| {
+                let overlap = to.min(source as f32 + 1.0) - from.max(source as f32);
+                (source, overlap * scale)
+            })
+            .filter(|(_, overlap)| *overlap > 0.0)
+    };
+    let mut image = Gray::new(width, height);
+    for y in 0..height {
+        for x in 0..width {
+            let mut coverage = 0.0;
+            for (source_y, weight_y) in overlaps(y, top, bitmap.len()) {
+                for (source_x, weight_x) in overlaps(x, left, source_width) {
+                    if bitmap[source_y][source_x] {
+                        coverage += weight_x * weight_y;
+                    }
+                }
+            }
+            image.add(x as i64, y as i64, coverage);
+        }
+    }
+    image
+}
 
 /// Draws `text` on `count` lines of about equal length, if it fits.
 fn draw_text(
@@ -599,6 +708,23 @@ mod tests {
         let (width, height) = size("いますぐ輪廻", 76, 23);
         assert!(width <= 76 && height > 14);
         assert!(render("いますぐ輪廻", 76, 5).is_none());
+    }
+
+    #[test]
+    fn images_are_scaled_sharply_when_they_can_be() {
+        let image = image("輪", 1, (400, 200), (300, 150)).unwrap();
+        assert_eq!((image.width, image.height), (400, 200));
+        // The 48-pixel font, three times as large.
+        assert!(image.pixels.iter().all(|pixel| [0, 255].contains(pixel)));
+        let inked_rows = (0..200).filter(|y| (0..400).any(|x| image.get(x, *y) > 0));
+        let (first, last) = (inked_rows.clone().min().unwrap(), inked_rows.max().unwrap());
+        assert!((100..144).contains(&(last - first)));
+        assert!(first >= 25 && last < 175);
+
+        // Shrunk, with pixels that are partly covered.
+        let image = super::image("輪", 1, (40, 20), (20, 10)).unwrap();
+        assert!(image.pixels.iter().any(|pixel| ![0, 255].contains(pixel)));
+        assert!(super::image("輪\u{1f600}", 1, (40, 20), (20, 10)).is_none());
     }
 
     #[test]

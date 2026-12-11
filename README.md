@@ -38,6 +38,7 @@ After a successful login, the token is saved locally so you do not need to paste
 - Combos, praise and a progress bar that reward correct answers
 - Notifications when a review moves an item up an SRS stage
 - Kanji, vocabulary and radicals drawn as pixel art on a color for their type, sized to fit the terminal (uses [Kuronuri](assets/kuronuri/README.md))
+- [Sixel images](#sixel-images) of them on terminals that can show them, in Kuronuri or a font you choose
 
 ## Offline
 
@@ -98,6 +99,24 @@ Each item is one card that asks for its meaning and reading at once. `Space` or 
 They are the `anki_show`, `anki_again` and `anki_good` keys, so you can change them, such as to `anki_again = 1, n`.
 
 Your synonyms are shown with the meanings, and plain-character buttons work at any time, as nothing is typed. If several files set `anki`, the last one by name wins. It is read when the app starts.
+
+## Sixel images
+
+On terminals that can show sixel images, such as foot, WezTerm, iTerm2, Konsole, Windows Terminal (from WSL), mlterm and xterm with `-ti vt340`, subjects are drawn as images instead of with block characters. They take the same room, but have the terminal's own pixels, so they are sharper. The app asks the terminal whether it can show them when it starts. To choose, add these lines to a `*.conf` file in `~/.config/wkt`:
+
+```ini
+# auto (the default), 1 to draw images even if the terminal does not say it can, or 0 for blocks.
+sixel = auto
+
+# The font of the images.
+font = Hiragino Mincho ProN
+```
+
+- `font` is `kuronuri` (the default), the name of a font, or the path to a font file (`.ttf`, `.otf`, `.ttc` or `.otc`). Kuronuri is the pixel font of the block characters, drawn larger.
+- `wanikani --lsfonts` (or `cargo run -- --lsfonts`) lists the fonts with Japanese characters and their styles. A family's name picks its regular style, and its name with a style picks that one, such as `font = Noto Serif JP Bold`. Fonts are looked for in the system's usual font folders.
+- Characters that the font lacks, and radicals without characters, are drawn in Kuronuri.
+- The font is only used for images. Problems with it are shown on the login screen, and Kuronuri is used instead.
+- The app needs the size of the terminal's cells in pixels, which it asks for or reads from the size of the window. The Windows version does not draw images.
 
 ## Statistics
 

@@ -3,10 +3,12 @@ mod config;
 mod curses;
 mod database;
 mod effects;
+mod fonts;
 mod history;
 mod keys;
 mod pixel;
 mod progress;
+mod sixel;
 // From neocrystal, as it is.
 #[allow(clippy::all)]
 mod tui_ir;
@@ -38,7 +40,7 @@ use progress::{
 };
 use ui::{
     Alignment, Block, BorderType, Borders, Clear, Color, Constraint, Direction, Frame, Layout,
-    Line, Modifier, Paragraph, Rect, Span, Style,
+    Line, Modifier, Paragraph, Picture, Rect, Span, Style,
 };
 use widgets::{Dashboard, Forecast, Mistake};
 
@@ -80,9 +82,16 @@ const VOCABULARY_COLOR: Color = Color::Indexed(91); // #8700af
 type AppResult<T> = Result<T, Box<dyn Error>>;
 
 fn main() -> AppResult<()> {
-    if std::env::args().nth(1).as_deref() == Some("--lsconf") {
-        list_config();
-        return Ok(());
+    match std::env::args().nth(1).as_deref() {
+        Some("--lsconf") => {
+            list_config();
+            return Ok(());
+        }
+        Some("--lsfonts") => {
+            list_fonts();
+            return Ok(());
+        }
+        _ => {}
     }
     let mut terminal = Terminal::start();
     TuiApp::new(load_stored_token(), Storage::for_user()).run(&mut terminal)
@@ -103,6 +112,18 @@ fn list_config() {
     println!("{}", config::list(&config));
     for problem in problems {
         eprintln!("{problem}");
+    }
+}
+
+/// Prints the fonts that can draw subjects, for the `font` setting.
+fn list_fonts() {
+    println!(
+        "# Fonts with Japanese characters, for sixel images. Set one in a .conf file by its name,\n\
+         # with a style if you like, such as font = Noto Serif JP Bold.\n\
+         # font = kuronuri is the pixel font that is built in."
+    );
+    for (family, styles) in fonts::japanese_families() {
+        println!("{family}: {}", styles.join(", "));
     }
 }
 
@@ -373,6 +394,10 @@ struct TuiApp {
     keys: Keymap,
     /// Whether the flashcard shows its answer.
     is_card_revealed: bool,
+    sixel: config::Sixel,
+    font: Option<String>,
+    /// Whether subjects are drawn as pictures, which the terminal shows as images.
+    has_pictures: bool,
 }
 
 impl TuiApp {
@@ -454,10 +479,19 @@ impl TuiApp {
             anki: config.anki,
             keys: config.keys,
             is_card_revealed: false,
+            sixel: config.sixel,
+            font: config.font,
+            has_pictures: false,
         }
     }
 
     fn run(mut self, terminal: &mut Terminal) -> AppResult<()> {
+        let (graphics, problem) = sixel::Graphics::start(self.sixel, self.font.as_deref());
+        self.has_pictures = graphics.is_some();
+        terminal.graphics = graphics;
+        if let Some(problem) = problem {
+            self.error.get_or_insert(problem);
+        }
         loop {
             while let Ok(event) = self.events.try_recv() {
                 self.handle_background_event(event);
@@ -2302,10 +2336,18 @@ impl TuiApp {
             None => None,
         };
         let pixel_art = text.and_then(|text| {
-            pixel::render(&text, width.into(), max_height.saturating_sub(2).into())
+            let drawn =
+                pixel::render_lines(&text, width.into(), max_height.saturating_sub(2).into());
+            drawn.map(|drawn| (text, drawn))
         });
+        let mut picture = None;
         let mut lines: Vec<Line> = match pixel_art {
-            Some(lines) => lines,
+            // The picture takes as much room as the pixel art, which it is drawn in place of.
+            Some((text, (lines, count))) if self.has_pictures => {
+                picture = Some((text, count, lines.len() as u16));
+                vec![Line::default(); lines.len()]
+            }
+            Some((_, (lines, _))) => lines,
             None => vec![Line::styled(
                 subject.display_name(),
                 Style::default().add_modifier(Modifier::Bold),
@@ -2328,7 +2370,7 @@ impl TuiApp {
         };
 
         let height = lines.len() as u16 + 2;
-        let header = Paragraph::new(lines)
+        let mut header = Paragraph::new(lines)
             .alignment(Alignment::Center)
             .style(Style::default().fg(SUBJECT_INK).bg(background))
             .block(
@@ -2338,6 +2380,15 @@ impl TuiApp {
                     .borders(Borders::TOP | Borders::BOTTOM)
                     .plain_border(),
             );
+        if let Some((text, lines, rows)) = picture {
+            header = header.picture(Picture {
+                text,
+                lines,
+                rows,
+                ink: SUBJECT_INK,
+                background,
+            });
+        }
         (header, height)
     }
 
@@ -3543,6 +3594,37 @@ mod tests {
         assert_eq!(answer_row, Some(18));
         assert!(drawn.contains('█'));
         assert!(drawn.contains("Esc returns to menu."));
+    }
+
+    #[test]
+    fn subjects_are_pictures_where_the_terminal_shows_images() {
+        let pictures = |app: &TuiApp| {
+            let mut frame = Frame::new(80, 24);
+            app.render(&mut frame);
+            let pictures = frame.take_pictures();
+            (pictures, ui::Grid::draw(frame).text())
+        };
+        let mut app = app_showing("輪廻", Screen::ReviewQuiz);
+        let (blocks, drawn) = pictures(&app);
+        assert!(blocks.is_empty());
+        let answer_row = drawn.lines().position(|line| line.contains("Meaning"));
+
+        // The same room as the pixel art, with blank cells under the picture.
+        app.has_pictures = true;
+        let (placed, drawn) = pictures(&app);
+        assert!(!drawn.contains('█'));
+        assert_eq!(
+            drawn.lines().position(|line| line.contains("Meaning")),
+            answer_row
+        );
+        assert_eq!(placed.len(), 1);
+        let picture = &placed[0].picture;
+        assert_eq!(
+            (picture.text.as_str(), picture.lines, picture.rows),
+            ("輪廻", 1, 14)
+        );
+        assert_eq!(placed[0].area, Rect::new(1, 1, 78, 16));
+        assert_eq!(picture.background, VOCABULARY_COLOR);
     }
 
     #[test]

@@ -1,0 +1,522 @@
+//! Sixel images of subjects, on terminals that can show them.
+//!
+//! ncurses does not know about images, so the area of a picture is drawn as blank cells in its
+//! background, and the image is written over them after ncurses has drawn the screen. It is drawn
+//! again only when it changes. Writing text to a cell removes the image there, but ncurses may
+//! paint blank cells by erasing them, which not every terminal takes to remove images. So the old
+//! picture is covered with spaces first, and then ncurses paints its rows again. Images are opaque,
+//! so that one drawn over another hides it even where it would be blank.
+
+use std::io::Write;
+
+use ab_glyph::{Font, FontVec, GlyphId, point};
+
+use crate::config::Sixel;
+use crate::fonts;
+use crate::pixel::{self, Gray};
+use crate::ui::{Picture, Placed, Rect};
+
+/// Shades of the ink, including none.
+const LEVELS: usize = 16;
+
+/// Space between lines of text, as a share of their height.
+const LINE_GAP: f32 = 0.1;
+
+/// Room at each side of the text, in cells.
+const MARGIN: u16 = 1;
+
+/// Draws pictures as sixel images.
+pub struct Graphics {
+    /// The size of a cell in pixels, as the terminal answered when asked.
+    answered_cell: Option<(u16, u16)>,
+    /// The font of the `font` setting, or `None` for Kuronuri.
+    font: Option<FontVec>,
+    /// The picture on the screen, with the size of a cell then.
+    shown: Option<(Placed, (u16, u16))>,
+    /// A picture to draw once ncurses has drawn the screen.
+    pending: Option<(Placed, (u16, u16))>,
+    /// The size of the screen in cells. ncurses paints everything again when it changes.
+    screen: (u16, u16),
+}
+
+impl Graphics {
+    /// Starts drawing pictures if the terminal can show sixel images, or the setting says to.
+    /// Also returns what went wrong, such as with the font.
+    pub fn start(setting: Sixel, font: Option<&str>) -> (Option<Graphics>, Option<String>) {
+        if setting == Sixel::Off {
+            return (None, None);
+        }
+        let reply = query::ask();
+        let can_show = reply.as_ref().is_some_and(|reply| reply.has_sixel);
+        if !can_show && setting == Sixel::Auto {
+            return (None, None);
+        }
+        let answered_cell = reply.and_then(|reply| reply.cell);
+        if answered_cell.or_else(query::cell_from_window).is_none() {
+            let problem =
+                "sixel images are off, as the terminal does not say how large its cells are";
+            return (None, Some(problem.to_string()));
+        }
+        let (font, problem) = match font {
+            Some(name) => match load_font(name) {
+                Ok(font) => (Some(font), None),
+                Err(problem) => (None, Some(format!("font: {problem}, so it is Kuronuri"))),
+            },
+            None => (None, None),
+        };
+        let graphics = Graphics {
+            answered_cell,
+            font,
+            shown: None,
+            pending: None,
+            screen: (0, 0),
+        };
+        (Some(graphics), problem)
+    }
+
+    /// Decides what to draw once ncurses has drawn the screen. Returns the rows that ncurses must
+    /// paint again to remove the picture that was shown.
+    pub fn update(&mut self, placed: Option<Placed>, screen: (u16, u16)) -> Option<Rect> {
+        let cell = query::cell_from_window().or(self.answered_cell)?;
+        self.update_with_cell(placed, screen, cell)
+    }
+
+    fn update_with_cell(
+        &mut self,
+        placed: Option<Placed>,
+        screen: (u16, u16),
+        cell: (u16, u16),
+    ) -> Option<Rect> {
+        // An image that reaches the last row could make the terminal scroll.
+        let wanted = placed
+            .filter(|placed| placed.area.bottom() < screen.1)
+            .map(|placed| (placed, cell));
+        let is_resized = std::mem::replace(&mut self.screen, screen) != screen;
+        if wanted == self.shown && !is_resized {
+            return None;
+        }
+        let old = std::mem::replace(&mut self.shown, wanted.clone());
+        self.pending = wanted;
+        old.map(|(placed, _)| placed.area)
+    }
+
+    /// Writes spaces over `area`, to remove an image from it. ncurses does not know, so it must
+    /// paint the area again.
+    pub fn erase(area: Rect, out: &mut impl Write) {
+        let _ = write!(out, "\x1b7\x1b[0m");
+        for y in area.y..area.bottom() {
+            let spaces = " ".repeat(area.width.into());
+            let _ = write!(out, "\x1b[{};{}H{spaces}", y + 1, area.x + 1);
+        }
+        let _ = write!(out, "\x1b8");
+        let _ = out.flush();
+    }
+
+    /// Writes the picture that `update` decided on.
+    pub fn show(&mut self, out: &mut impl Write) {
+        let Some((placed, cell)) = self.pending.take() else {
+            return;
+        };
+        let Some(sixel) = self.draw(&placed, cell) else {
+            return;
+        };
+        // Saved and restored, as ncurses expects the cursor where it left it.
+        let _ = write!(
+            out,
+            "\x1b7\x1b[{};{}H{sixel}\x1b8",
+            placed.area.y + 1,
+            placed.area.x + 1
+        );
+        let _ = out.flush();
+    }
+
+    fn draw(&self, placed: &Placed, (cell_width, cell_height): (u16, u16)) -> Option<String> {
+        let picture = &placed.picture;
+        let pixels = |cells: u16, size: u16| usize::from(cells) * usize::from(size);
+        let full = (
+            pixels(placed.full.width, cell_width),
+            pixels(placed.full.height, cell_height),
+        );
+        let fit = (
+            pixels(placed.full.width.saturating_sub(MARGIN * 2), cell_width),
+            pixels(picture.rows.min(placed.full.height), cell_height),
+        );
+        let image = self
+            .font
+            .as_ref()
+            .and_then(|font| outline(font, &picture.text, picture.lines, full, fit))
+            .or_else(|| pixel::image(&picture.text, picture.lines, full, fit))?;
+        // Whole bands of six pixels, so that the image does not reach the rows below.
+        let height = pixels(placed.area.height, cell_height) / 6 * 6;
+        Some(encode(&image, height, picture))
+    }
+}
+
+fn load_font(name: &str) -> Result<FontVec, String> {
+    let (path, index) = fonts::find(name)?;
+    let data = std::fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let font = FontVec::try_from_vec_and_index(data, index)
+        .map_err(|_| format!("{} is not a font that can be read", path.display()))?;
+    if font.glyph_id('漢').0 == 0 {
+        return Err(format!("{name} has no kanji"));
+    }
+    Ok(font)
+}
+
+/// Draws `text` on `lines` lines in an outline font, as `pixel::image` does. Returns `None` if
+/// the font lacks a character, or has its own for a radical without one.
+fn outline(
+    font: &FontVec,
+    text: &str,
+    lines: usize,
+    (width, height): (usize, usize),
+    (fit_width, fit_height): (usize, usize),
+) -> Option<Gray> {
+    // Radicals without a character are Kuronuri's own drawings, in the private use area.
+    let is_drawing = |character: char| ('\u{e000}'..='\u{f8ff}').contains(&character);
+    let glyphs: Vec<GlyphId> = text
+        .chars()
+        .map(|character| {
+            let id = font.glyph_id(character);
+            (id.0 != 0 && !is_drawing(character)).then_some(id)
+        })
+        .collect::<Option<_>>()?;
+    if glyphs.is_empty() {
+        return None;
+    }
+    let rows: Vec<&[GlyphId]> = glyphs.chunks(glyphs.len().div_ceil(lines.max(1))).collect();
+    let advance =
+        |row: &[GlyphId]| -> f32 { row.iter().map(|id| font.h_advance_unscaled(*id)).sum() };
+    let widest = rows.iter().map(|row| advance(row)).fold(0.0, f32::max);
+    let count = rows.len() as f32;
+    let unit_height = font.height_unscaled();
+    // The height of a line in pixels, which is what ab_glyph scales by.
+    let size = (fit_height as f32 / (count + LINE_GAP * (count - 1.0)))
+        .min(fit_width as f32 * unit_height / widest.max(1.0));
+    if size < 4.0 {
+        return None;
+    }
+    let scale = size / unit_height;
+    let mut image = Gray::new(width, height);
+    let top = (height as f32 - size * (count + LINE_GAP * (count - 1.0))) / 2.0;
+    for (index, row) in rows.iter().enumerate() {
+        let baseline =
+            top + index as f32 * size * (1.0 + LINE_GAP) + font.ascent_unscaled() * scale;
+        let mut x = (width as f32 - advance(row) * scale) / 2.0;
+        for id in *row {
+            let glyph = id.with_scale_and_position(size, point(x, baseline));
+            if let Some(outlined) = font.outline_glyph(glyph) {
+                let bounds = outlined.px_bounds();
+                outlined.draw(|glyph_x, glyph_y, coverage| {
+                    let x = bounds.min.x as i64 + i64::from(glyph_x);
+                    let y = bounds.min.y as i64 + i64::from(glyph_y);
+                    image.add(x, y, coverage);
+                });
+            }
+            x += font.h_advance_unscaled(*id) * scale;
+        }
+    }
+    Some(image)
+}
+
+/// Writes the first `height` rows of an image as sixel, in shades from the background to the ink.
+fn encode(image: &Gray, height: usize, picture: &Picture) -> String {
+    let height = height.min(image.height);
+    let width = image.width;
+    let rgb = |color: crate::ui::Color| color.index().map_or((0, 0, 0), crate::curses::rgb);
+    let (ink, background) = (rgb(picture.ink), rgb(picture.background));
+    let level = |pixel: u8| (usize::from(pixel) * (LEVELS - 1) + 127) / 255;
+
+    let mut out = format!("\x1bP0;1;0q\"1;1;{width};{height}");
+    for shade in 0..LEVELS {
+        let mix = |from: u8, to: u8| {
+            let value = f32::from(from)
+                + (f32::from(to) - f32::from(from)) * shade as f32 / (LEVELS - 1) as f32;
+            (value * 100.0 / 255.0).round() as u8
+        };
+        out.push_str(&format!(
+            "#{shade};2;{};{};{}",
+            mix(background.0, ink.0),
+            mix(background.1, ink.1),
+            mix(background.2, ink.2)
+        ));
+    }
+    let bands = height.div_ceil(6);
+    for band in 0..bands {
+        let mut is_first = true;
+        for shade in 0..LEVELS {
+            let sixels: Vec<u8> = (0..width)
+                .map(|x| {
+                    (0..6)
+                        .filter(|row| {
+                            let y = band * 6 + row;
+                            y < height && level(image.get(x, y)) == shade
+                        })
+                        .fold(0, |bits, row| bits | 1 << row)
+                })
+                .collect();
+            let Some(end) = sixels.iter().rposition(|bits| *bits != 0) else {
+                continue;
+            };
+            if !is_first {
+                // Back to the start of the band, for the next shade.
+                out.push('$');
+            }
+            is_first = false;
+            out.push_str(&format!("#{shade}"));
+            for run in sixels[..=end].chunk_by(|left, right| left == right) {
+                let character = char::from(63 + run[0]);
+                if run.len() > 3 {
+                    out.push_str(&format!("!{}{character}", run.len()));
+                } else {
+                    (0..run.len()).for_each(|_| out.push(character));
+                }
+            }
+        }
+        if band + 1 < bands {
+            out.push('-');
+        }
+    }
+    out.push_str("\x1b\\");
+    out
+}
+
+/// Asking the terminal what it can do.
+mod query {
+    /// What the terminal answered.
+    #[derive(Debug, Default, PartialEq, Eq)]
+    pub struct Reply {
+        pub has_sixel: bool,
+        /// The width and height of a cell in pixels.
+        pub cell: Option<(u16, u16)>,
+    }
+
+    /// Reads the reply to the queries for the size of a cell (`CSI 16 t`) and the device
+    /// attributes (`CSI c`), whose 4 means sixel.
+    pub fn parse(reply: &str) -> Reply {
+        let attributes = reply.find("\x1b[?").and_then(|start| {
+            let rest = &reply[start + 3..];
+            rest.find('c').map(|end| &rest[..end])
+        });
+        let has_sixel =
+            attributes.is_some_and(|attributes| attributes.split(';').any(|value| value == "4"));
+        let cell = reply.find("\x1b[6;").and_then(|start| {
+            let rest = &reply[start + 4..];
+            let (height, rest) = rest.split_once(';')?;
+            let (width, _) = rest.split_once('t')?;
+            let size = (width.parse().ok()?, height.parse().ok()?);
+            (size.0 > 0 && size.1 > 0).then_some(size)
+        });
+        Reply { has_sixel, cell }
+    }
+
+    #[cfg(unix)]
+    pub use unix::{ask, cell_from_window};
+
+    #[cfg(not(unix))]
+    pub fn ask() -> Option<Reply> {
+        None
+    }
+
+    #[cfg(not(unix))]
+    pub fn cell_from_window() -> Option<(u16, u16)> {
+        None
+    }
+
+    #[cfg(unix)]
+    mod unix {
+        use std::fs::{File, OpenOptions};
+        use std::io::{Read, Write};
+        use std::os::fd::AsRawFd;
+        use std::time::{Duration, Instant};
+
+        use super::Reply;
+
+        /// Terminals answer at once, but over a slow connection it takes longer. An answer that
+        /// comes later would be read as keys.
+        const TIMEOUT: Duration = Duration::from_secs(1);
+
+        pub fn ask() -> Option<Reply> {
+            let tty = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/tty")
+                .ok()?;
+            let fd = tty.as_raw_fd();
+            // SAFETY: termios is plain data that tcgetattr fills in.
+            let mut saved: libc::termios = unsafe { std::mem::zeroed() };
+            // SAFETY: fd is open for the call, and saved is a termios.
+            if unsafe { libc::tcgetattr(fd, &mut saved) } != 0 {
+                return None;
+            }
+            let mut raw = saved;
+            raw.c_lflag &= !(libc::ICANON | libc::ECHO);
+            raw.c_cc[libc::VMIN] = 0;
+            raw.c_cc[libc::VTIME] = 0;
+            // SAFETY: as above.
+            unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) };
+            let reply = exchange(&tty);
+            // SAFETY: as above.
+            unsafe { libc::tcsetattr(fd, libc::TCSANOW, &saved) };
+            reply.map(|reply| super::parse(&reply))
+        }
+
+        /// Asks, and reads until the device attributes, which every terminal answers last.
+        fn exchange(mut tty: &File) -> Option<String> {
+            tty.write_all(b"\x1b[16t\x1b[c").ok()?;
+            let deadline = Instant::now() + TIMEOUT;
+            let mut reply = Vec::new();
+            loop {
+                let text = String::from_utf8_lossy(&reply);
+                if text
+                    .find("\x1b[?")
+                    .is_some_and(|start| text[start..].contains('c'))
+                {
+                    break;
+                }
+                let left = deadline.saturating_duration_since(Instant::now());
+                let mut poll = libc::pollfd {
+                    fd: tty.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: poll is one pollfd.
+                if left.is_zero()
+                    || unsafe { libc::poll(&mut poll, 1, left.as_millis() as i32) } <= 0
+                {
+                    break;
+                }
+                let mut buffer = [0; 256];
+                match tty.read(&mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => reply.extend_from_slice(&buffer[..read]),
+                }
+            }
+            Some(String::from_utf8_lossy(&reply).into_owned())
+        }
+
+        /// The size of a cell from the size of the window in pixels, which follows changes in
+        /// the font size. Not every terminal knows it.
+        pub fn cell_from_window() -> Option<(u16, u16)> {
+            // SAFETY: winsize is plain data that the ioctl fills in.
+            let mut size: libc::winsize = unsafe { std::mem::zeroed() };
+            // SAFETY: TIOCGWINSZ writes a winsize.
+            if unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut size) } != 0 {
+                return None;
+            }
+            let cell = (
+                size.ws_xpixel.checked_div(size.ws_col)?,
+                size.ws_ypixel.checked_div(size.ws_row)?,
+            );
+            (cell.0 > 0 && cell.1 > 0).then_some(cell)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::Color;
+
+    #[test]
+    fn replies_are_read() {
+        let reply = query::parse("\x1b[6;20;10t\x1b[?62;4;6;22c");
+        assert_eq!(
+            reply,
+            query::Reply {
+                has_sixel: true,
+                cell: Some((10, 20))
+            }
+        );
+        let reply = query::parse("\x1b[?62;22;42c");
+        assert_eq!(reply, query::Reply::default());
+        assert!(!query::parse("\x1b[?1;2c").has_sixel);
+        assert!(query::parse("\x1b[?4c").has_sixel);
+    }
+
+    fn picture() -> Picture {
+        Picture {
+            text: "輪".to_string(),
+            lines: 1,
+            rows: 2,
+            ink: Color::Indexed(231),
+            background: Color::Indexed(161),
+        }
+    }
+
+    #[test]
+    fn images_are_encoded_in_bands_of_shades() {
+        let mut image = Gray::new(4, 7);
+        image.add(0, 0, 1.0);
+        image.add(1, 0, 1.0);
+        image.add(2, 0, 1.0);
+        image.add(3, 0, 1.0);
+        image.add(0, 1, 1.0);
+        image.add(1, 6, 0.5);
+        let sixel = encode(&image, 7, &picture());
+        assert!(sixel.starts_with("\x1bP0;1;0q\"1;1;4;7#0;2;84;0;37#1;2;"));
+        // Full ink is white, and half is between it and the background.
+        assert!(sixel.contains("#15;2;100;100;100"));
+        assert!(sixel.contains("#8;2;93;53;71"));
+        // 63 + 1 for the top row, 63 + 3 for the top two.
+        // The background is drawn as well.
+        assert!(
+            sixel.ends_with("#0{}}}$#15B@@@-#0@?@@$#8?@\x1b\\"),
+            "{sixel:?}"
+        );
+        // Rows below `height` are left out.
+        assert!(encode(&image, 6, &picture()).ends_with("#15B@@@\x1b\\"));
+    }
+
+    #[test]
+    fn pictures_are_drawn_again_only_when_they_change() {
+        let placed = Placed {
+            area: Rect::new(0, 1, 10, 4),
+            full: Rect::new(0, 1, 10, 4),
+            picture: picture(),
+        };
+        let mut graphics = Graphics {
+            answered_cell: Some((10, 20)),
+            font: None,
+            shown: None,
+            pending: None,
+            screen: (0, 0),
+        };
+        assert_eq!(
+            graphics.update_with_cell(Some(placed.clone()), (80, 24), (10, 20)),
+            None
+        );
+        assert!(graphics.pending.is_some());
+        let mut out = Vec::new();
+        graphics.show(&mut out);
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.starts_with("\x1b7\x1b[2;1H\x1bP0;1;0q\"1;1;100;78"));
+        assert!(out.ends_with("\x1b\\\x1b8"));
+
+        assert_eq!(
+            graphics.update_with_cell(Some(placed.clone()), (80, 24), (10, 20)),
+            None
+        );
+        assert!(graphics.pending.is_none());
+        // Drawn again after the terminal is resized.
+        assert_eq!(
+            graphics.update_with_cell(Some(placed.clone()), (81, 24), (10, 20)),
+            Some(placed.area)
+        );
+        assert!(graphics.pending.is_some());
+        let moved = Placed {
+            area: Rect::new(0, 2, 10, 4),
+            ..placed.clone()
+        };
+        assert_eq!(
+            graphics.update_with_cell(Some(moved), (80, 24), (10, 20)),
+            Some(placed.area)
+        );
+        // Not at the bottom of the screen.
+        assert_eq!(
+            graphics.update_with_cell(Some(placed), (80, 5), (10, 20)),
+            Some(Rect::new(0, 2, 10, 4))
+        );
+        assert!(graphics.pending.is_none());
+    }
+}

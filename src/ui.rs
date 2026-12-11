@@ -642,6 +642,28 @@ impl Block {
     }
 }
 
+/// Text to draw as an image over an area, on terminals that can show images. The area's own cells
+/// are drawn as well, as the image's background.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Picture {
+    pub text: String,
+    /// How many lines the text is split into.
+    pub lines: usize,
+    /// How many rows of cells the text takes, in the middle of the area.
+    pub rows: u16,
+    pub ink: Color,
+    pub background: Color,
+}
+
+/// A picture and where it is, without the rows that were drawn over later.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Placed {
+    pub area: Rect,
+    /// The area before anything was drawn over it, to center the picture as if nothing were.
+    pub full: Rect,
+    pub picture: Picture,
+}
+
 /// Lines of text in an area, wrapped or cut off at its edge.
 #[derive(Clone, Debug, Default)]
 pub struct Paragraph {
@@ -650,6 +672,7 @@ pub struct Paragraph {
     alignment: Alignment,
     wrap: bool,
     block: Option<Block>,
+    picture: Option<Picture>,
 }
 
 pub trait IntoLines {
@@ -708,6 +731,12 @@ impl Paragraph {
         self.block = Some(block);
         self
     }
+
+    /// Shows `picture` over the area inside the block, on terminals that can.
+    pub fn picture(mut self, picture: Picture) -> Self {
+        self.picture = Some(picture);
+        self
+    }
 }
 
 pub trait Widget {
@@ -745,6 +774,9 @@ impl Widget for Paragraph {
             };
             frame.print_line(x, y, line, self.style, inner.right());
         }
+        if let Some(picture) = self.picture {
+            frame.place(inner, picture);
+        }
     }
 }
 
@@ -767,6 +799,7 @@ impl Widget for Clear {
 pub struct Frame {
     ui: UI<()>,
     area: Rect,
+    pictures: Vec<Placed>,
 }
 
 impl Frame {
@@ -774,11 +807,42 @@ impl Frame {
         Self {
             ui: UI::new(width.into(), height.into()),
             area: Rect::new(0, 0, width, height),
+            pictures: Vec::new(),
         }
     }
 
     pub fn area(&self) -> Rect {
         self.area
+    }
+
+    /// Shows `picture` over `area`, on terminals that can. What is drawn over it later hides its
+    /// rows from there down.
+    pub fn place(&mut self, area: Rect, picture: Picture) {
+        let area = area.intersection(self.area);
+        if !area.is_empty() {
+            self.pictures.push(Placed {
+                area,
+                full: area,
+                picture,
+            });
+        }
+    }
+
+    /// The pictures that can still be seen.
+    pub fn take_pictures(&mut self) -> Vec<Placed> {
+        let mut pictures = std::mem::take(&mut self.pictures);
+        pictures.retain(|placed| !placed.area.is_empty());
+        pictures
+    }
+
+    /// Hides the rows of pictures from where `area` is drawn over them.
+    fn cover(&mut self, area: Rect) {
+        for placed in &mut self.pictures {
+            if !placed.area.intersection(area).is_empty() {
+                let visible = area.y.saturating_sub(placed.area.y);
+                placed.area.height = placed.area.height.min(visible);
+            }
+        }
     }
 
     pub fn render_widget(&mut self, widget: impl Widget, area: Rect) {
@@ -789,6 +853,7 @@ impl Frame {
     pub fn fill(&mut self, area: Rect, style: Style) {
         let area = area.intersection(self.area);
         if !area.is_empty() {
+            self.cover(area);
             let (x, y) = (area.x.into(), area.y.into());
             let (width, height) = (area.width.into(), area.height.into());
             self.ui
@@ -799,6 +864,7 @@ impl Frame {
     fn repeat_x(&mut self, x: u16, y: u16, symbol: &str, style: Style, count: u16) {
         let count = count.min(self.area.right().saturating_sub(x));
         if y < self.area.bottom() && count > 0 {
+            self.cover(Rect::new(x, y, count, 1));
             self.ui
                 .inject_simx(x.into(), y.into(), symbol, style.encode(), count.into());
         }
@@ -807,6 +873,7 @@ impl Frame {
     fn repeat_y(&mut self, x: u16, y: u16, symbol: &str, style: Style, count: u16) {
         let count = count.min(self.area.bottom().saturating_sub(y));
         if x < self.area.right() && count > 0 {
+            self.cover(Rect::new(x, y, 1, count));
             self.ui
                 .inject_simy(x.into(), y.into(), symbol, style.encode(), count.into());
         }
@@ -835,6 +902,7 @@ impl Frame {
             right += width;
         }
         if !fitting.is_empty() {
+            self.cover(Rect::new(x, y, right - x, 1));
             self.ui
                 .inject_si(x.into(), y.into(), &fitting, style.encode());
         }
@@ -995,6 +1063,35 @@ mod tests {
             .map(Line::to_string)
             .collect();
         assert_eq!(rows, ["abc", "def", "gh", "ij"]);
+    }
+
+    #[test]
+    fn pictures_are_hidden_from_where_they_are_drawn_over() {
+        let picture = Picture {
+            text: "輪".to_string(),
+            lines: 1,
+            rows: 4,
+            ink: Color::Indexed(231),
+            background: Color::Indexed(161),
+        };
+        let mut frame = Frame::new(20, 10);
+        let paragraph = Paragraph::new(vec![Line::default(); 6]).picture(picture.clone());
+        frame.render_widget(
+            paragraph.block(Block::default().borders(Borders::ALL)),
+            Rect::new(0, 0, 20, 8),
+        );
+        frame.print(0, 9, "below", Style::default(), 20);
+        frame.render_widget(Clear, Rect::new(5, 5, 4, 4));
+        let pictures = frame.take_pictures();
+        assert_eq!(pictures.len(), 1);
+        assert_eq!(pictures[0].area, Rect::new(1, 1, 18, 4));
+        assert_eq!(pictures[0].full, Rect::new(1, 1, 18, 6));
+
+        let mut frame = Frame::new(20, 10);
+        frame.place(Rect::new(0, 2, 20, 4), picture);
+        frame.print(3, 1, "above", Style::default(), 20);
+        frame.render_widget(Clear, Rect::new(0, 0, 20, 3));
+        assert!(frame.take_pictures().is_empty());
     }
 
     #[test]

@@ -12,6 +12,8 @@ wana_kana = "4"
 fastrand = "2.3"
 unicode-width = "0.2.2"
 unicode-segmentation = "1.12.0"
+ab_glyph = "0.2"
+ttf-parser = "0.25"
 
 [features]
 # Logs tui_ir's instructions, as in neocrystal.
@@ -22,3 +24,6 @@ pancurses = { version = "0.17.0", features = ["win32", "wide"] }
 
 [target.'cfg(unix)'.dependencies]
 pancurses = { version = "0.17.0", features = ["wide"] }
+# The same ncurses as pancurses, for what pancurses leaves out.
+ncurses = "5.101"
+libc = "0.2"
