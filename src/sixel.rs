@@ -210,24 +210,38 @@ fn outline(
         return None;
     }
     let scale = size / unit_height;
-    let mut image = Gray::new(width, height);
-    let top = (height as f32 - size * (count + LINE_GAP * (count - 1.0))) / 2.0;
+    let mut outlined = Vec::new();
     for (index, row) in rows.iter().enumerate() {
-        let baseline =
-            top + index as f32 * size * (1.0 + LINE_GAP) + font.ascent_unscaled() * scale;
+        let baseline = index as f32 * size * (1.0 + LINE_GAP) + font.ascent_unscaled() * scale;
         let mut x = (width as f32 - advance(row) * scale) / 2.0;
         for id in *row {
             let glyph = id.with_scale_and_position(size, point(x, baseline));
-            if let Some(outlined) = font.outline_glyph(glyph) {
-                let bounds = outlined.px_bounds();
-                outlined.draw(|glyph_x, glyph_y, coverage| {
-                    let x = bounds.min.x as i64 + i64::from(glyph_x);
-                    let y = bounds.min.y as i64 + i64::from(glyph_y);
-                    image.add(x, y, coverage);
-                });
-            }
+            outlined.extend(font.outline_glyph(glyph));
             x += font.h_advance_unscaled(*id) * scale;
         }
+    }
+    // Centered by the ink, as fonts place characters in their lines unevenly, such as Noto's
+    // kanji, which sit low.
+    let ink_top = outlined
+        .iter()
+        .map(|glyph| glyph.px_bounds().min.y)
+        .fold(f32::MAX, f32::min);
+    let ink_bottom = outlined
+        .iter()
+        .map(|glyph| glyph.px_bounds().max.y)
+        .fold(f32::MIN, f32::max);
+    if ink_top > ink_bottom {
+        return None;
+    }
+    let shift = ((height as f32 - (ink_bottom - ink_top)) / 2.0 - ink_top).round() as i64;
+    let mut image = Gray::new(width, height);
+    for glyph in outlined {
+        let bounds = glyph.px_bounds();
+        glyph.draw(|glyph_x, glyph_y, coverage| {
+            let x = bounds.min.x as i64 + i64::from(glyph_x);
+            let y = bounds.min.y as i64 + i64::from(glyph_y) + shift;
+            image.add(x, y, coverage);
+        });
     }
     Some(image)
 }
@@ -500,6 +514,31 @@ mod tests {
         );
         // Rows below `height` are left out.
         assert!(encode(&image, 6, &picture()).ends_with("#15B@@@\x1b\\"));
+    }
+
+    /// The rows above and below the ink of an image.
+    fn space_above_and_below(image: &Gray) -> (usize, usize) {
+        let rows: Vec<usize> = (0..image.height)
+            .filter(|y| (0..image.width).any(|x| image.get(x, *y) > 0))
+            .collect();
+        (rows[0], image.height - 1 - rows[rows.len() - 1])
+    }
+
+    #[test]
+    fn outline_text_is_centered_by_its_ink() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tools/bake-font/NotoSerifSC-subset.ttf"
+        );
+        let font = FontVec::try_from_vec(std::fs::read(path).unwrap()).unwrap();
+        for (text, lines) in [("业", 1), ("丆业", 1), ("丆业", 2)] {
+            let image = outline(&font, text, lines, (400, 300), (380, 200)).unwrap();
+            let (above, below) = space_above_and_below(&image);
+            assert!(
+                above.abs_diff(below) <= 1,
+                "{text}: {above} above, {below} below"
+            );
+        }
     }
 
     #[test]
