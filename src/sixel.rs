@@ -131,10 +131,13 @@ impl Graphics {
         let Some(sixel) = self.draw(&placed, cell) else {
             return;
         };
-        // Saved and restored, as ncurses expects the cursor where it left it.
+        // Saved and restored, as ncurses expects the cursor where it left it. The margins are
+        // set to the whole screen first: terminals scroll an image that would reach below the
+        // bottom margin, and one left from a smaller window, such as 24 rows, moved the picture
+        // up and cut off its top in foot. ncurses sets them again when it scrolls.
         let _ = write!(
             out,
-            "\x1b7\x1b[{};{}H{sixel}\x1b8",
+            "\x1b7\x1b[r\x1b[{};{}H{sixel}\x1b8",
             placed.area.y + 1,
             placed.area.x + 1
         );
@@ -276,8 +279,10 @@ pub fn terminal_report() -> String {
         query::startup_reply().unwrap_or("(not asked: sixel = off)")
     );
     // The size of the text area in pixels, of a cell, and in cells, the largest sixel image,
-    // the color registers, and the device attributes, which come last.
-    let questions = "\x1b[14t\x1b[16t\x1b[18t\x1b[?2;1;0S\x1b[?1;1;0S\x1b[c";
+    // the color registers, the margins, origin mode, sixel display mode, and the device
+    // attributes, which come last.
+    let questions =
+        "\x1b[14t\x1b[16t\x1b[18t\x1b[?2;1;0S\x1b[?1;1;0S\x1bP$qr\x1b\\\x1b[?6$p\x1b[?80$p\x1b[c";
     let _ = writeln!(out, "asked now: {questions:?}");
     let _ = writeln!(
         out,
@@ -770,7 +775,7 @@ mod tests {
         let mut out = Vec::new();
         graphics.show(&mut out);
         let out = String::from_utf8(out).unwrap();
-        assert!(out.starts_with("\x1b7\x1b[2;1H\x1bP0;1;0q\"1;1;100;80"));
+        assert!(out.starts_with("\x1b7\x1b[r\x1b[2;1H\x1bP0;1;0q\"1;1;100;80"));
         assert!(out.ends_with("\x1b\\\x1b8"));
 
         assert_eq!(
