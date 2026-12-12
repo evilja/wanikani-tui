@@ -20,6 +20,12 @@ const MAX_PAIRS: i16 = 255;
 /// How long to wait after Esc for the key that it may be Alt with.
 const ESCAPE_DELAY: &str = "25";
 
+/// How long to wait, in milliseconds, for the next character of an escape sequence that has begun.
+const SEQUENCE_WAIT: i32 = 25;
+
+/// The most characters read of an escape sequence that ncurses does not know.
+const MAX_SEQUENCE: usize = 256;
+
 pub struct Terminal {
     window: Window,
     /// The number of colors, or 0 without colors.
@@ -87,6 +93,12 @@ impl Terminal {
         }
     }
 
+    /// Throws away keys that came before they were asked for, such as the terminal's replies
+    /// to questions or what was typed while the program started.
+    pub fn discard_input(&mut self) {
+        pancurses::flushinp();
+    }
+
     /// Waits up to `timeout` for a key.
     pub fn read_key(&mut self, timeout: Duration) -> Option<KeyEvent> {
         self.window
@@ -97,6 +109,13 @@ impl Terminal {
             Input::Character('\x1b') => {
                 self.window.timeout(0);
                 match self.window.getch() {
+                    // A sequence that ncurses does not know, such as a terminal's reply that came
+                    // late or the marks around pasted text. Its characters are not keys.
+                    Some(Input::Character(introducer @ ('[' | 'O' | 'P' | ']' | '_')))
+                        if self.skip_sequence(introducer) =>
+                    {
+                        None
+                    }
                     Some(Input::Character(character)) if character != '\x1b' => {
                         let mut event = keys::from_character(character);
                         event.modifiers = event.modifiers | KeyModifiers::ALT;
@@ -115,6 +134,31 @@ impl Terminal {
             Input::KeyDown => key(KeyCode::Down),
             input => function_key(input).and_then(|number| key(KeyCode::F(number))),
         }
+    }
+
+    /// Reads the rest of an escape sequence that begins with Esc and `introducer`. Returns false
+    /// if nothing follows at once, which makes it Alt and the introducer, as a person types it.
+    fn skip_sequence(&mut self, introducer: char) -> bool {
+        // The timeout is 0, so this is what came with the Esc.
+        let Some(mut input) = self.window.getch() else {
+            return false;
+        };
+        self.window.timeout(SEQUENCE_WAIT);
+        let mut previous = None;
+        for _ in 0..MAX_SEQUENCE {
+            let Input::Character(character) = input else {
+                break;
+            };
+            if ends_sequence(introducer, previous, character) {
+                break;
+            }
+            previous = Some(character);
+            match self.window.getch() {
+                Some(next) => input = next,
+                None => break,
+            }
+        }
+        true
     }
 
     /// The color pair for a style's colors, made when it is first needed.
@@ -183,6 +227,19 @@ fn repaint(y: u16, count: u16) {
 
 #[cfg(not(unix))]
 fn repaint(_y: u16, _count: u16) {}
+
+/// Whether `character` is the last of an escape sequence that began with Esc and `introducer`,
+/// after `previous`.
+fn ends_sequence(introducer: char, previous: Option<char>, character: char) -> bool {
+    match introducer {
+        // CSI: parameters and intermediates, then a final character.
+        '[' => ('\x40'..='\x7e').contains(&character),
+        // SS3: one character.
+        'O' => true,
+        // DCS, OSC and APC: a string, then BEL or ST (Esc and a backslash).
+        _ => character == '\x07' || (previous == Some('\x1b') && character == '\\'),
+    }
+}
 
 fn function_key(input: Input) -> Option<u8> {
     Some(match input {
@@ -256,6 +313,31 @@ pub fn rgb(index: u8) -> (u8, u8, u8) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Reads `sequence`, which follows Esc and its introducer, and returns how many characters
+    /// were read.
+    fn read_sequence(introducer: char, sequence: &str) -> usize {
+        let mut previous = None;
+        for (count, character) in sequence.chars().enumerate() {
+            if ends_sequence(introducer, previous, character) {
+                return count + 1;
+            }
+            previous = Some(character);
+        }
+        sequence.len()
+    }
+
+    #[test]
+    fn whole_escape_sequences_are_read() {
+        // Device attributes and the size of a cell, from a terminal that answered late.
+        assert_eq!(read_sequence('[', "?62;4;6;22cabc"), 11);
+        assert_eq!(read_sequence('[', "6;20;10tabc"), 8);
+        // The marks around pasted text.
+        assert_eq!(read_sequence('[', "200~token"), 4);
+        assert_eq!(read_sequence('O', "Pabc"), 1);
+        assert_eq!(read_sequence(']', "11;rgb:0/0/0\x07abc"), 13);
+        assert_eq!(read_sequence('P', "1$r0m\x1b\\abc"), 7);
+    }
 
     #[test]
     fn colors_are_reduced_to_what_the_terminal_has() {

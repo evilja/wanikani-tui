@@ -492,6 +492,9 @@ impl TuiApp {
         if let Some(problem) = problem {
             self.error.get_or_insert(problem);
         }
+        // Nothing has been asked for yet, so what came is not keys, such as the rest of a reply
+        // to the questions about sixel images.
+        terminal.discard_input();
         loop {
             while let Ok(event) = self.events.try_recv() {
                 self.handle_background_event(event);
@@ -1795,11 +1798,11 @@ impl TuiApp {
         .block(Block::default().borders(Borders::LEFT | Borders::RIGHT));
         frame.render_widget(help, chunks[1]);
 
-        let masked = "*".repeat(self.token_input.len());
+        let masked = "*".repeat(self.token_input.chars().count());
         let input = Paragraph::new(vec![
             Line::from(masked),
             Line::styled(
-                format!("{} characters", self.token_input.trim().len()),
+                format!("{} characters", self.token_input.trim().chars().count()),
                 Style::default().fg(Color::Gray),
             ),
         ])
