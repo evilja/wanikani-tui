@@ -156,8 +156,11 @@ impl Graphics {
             .as_ref()
             .and_then(|font| outline(font, &picture.text, picture.lines, full, fit))
             .or_else(|| pixel::image(&picture.text, picture.lines, full, fit))?;
-        // Whole bands of six pixels, so that the image does not reach the rows below.
-        let height = pixels(placed.area.height, cell_height) / 6 * 6;
+        // All of the rows, even if the last band of six pixels is not whole. Rows of the image
+        // left out would show the terminal's own background below it. The raster attributes say
+        // where the image ends, and the rest of the band is not drawn, so it does not reach the
+        // rows below.
+        let height = pixels(placed.area.height, cell_height);
         Some(encode(&image, height, picture))
     }
 }
@@ -500,6 +503,25 @@ mod tests {
     }
 
     #[test]
+    fn images_cover_all_of_their_rows() {
+        // 3 rows of 17 pixels are 51, which is not whole bands of six.
+        let placed = Placed {
+            area: Rect::new(0, 0, 10, 3),
+            full: Rect::new(0, 0, 10, 4),
+            picture: picture(),
+        };
+        let graphics = Graphics {
+            answered_cell: None,
+            font: None,
+            shown: None,
+            pending: None,
+            screen: (0, 0),
+        };
+        let sixel = graphics.draw(&placed, (8, 17)).unwrap();
+        assert!(sixel.starts_with("\x1bP0;1;0q\"1;1;80;51#"), "{sixel:?}");
+    }
+
+    #[test]
     fn pictures_are_drawn_again_only_when_they_change() {
         let placed = Placed {
             area: Rect::new(0, 1, 10, 4),
@@ -521,7 +543,7 @@ mod tests {
         let mut out = Vec::new();
         graphics.show(&mut out);
         let out = String::from_utf8(out).unwrap();
-        assert!(out.starts_with("\x1b7\x1b[2;1H\x1bP0;1;0q\"1;1;100;78"));
+        assert!(out.starts_with("\x1b7\x1b[2;1H\x1bP0;1;0q\"1;1;100;80"));
         assert!(out.ends_with("\x1b\\\x1b8"));
 
         assert_eq!(
