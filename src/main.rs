@@ -2214,15 +2214,25 @@ impl TuiApp {
             outer.width.saturating_sub(2),
             max_header,
         );
+        // The subject and the answer are in the middle of the screen. What comes after an answer
+        // takes the room below, and the room above if it needs more.
+        let width = outer.width.saturating_sub(2);
+        let free = outer
+            .height
+            .saturating_sub(header_height + QUIZ_PANELS_HEIGHT + STATUS_HEIGHT);
+        let below = outer.height.saturating_sub(header_height + STATUS_HEIGHT);
+        let space = (free / 2).min(below.saturating_sub(self.quiz_body_height(subject, width)));
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .horizontal_margin(1)
             .constraints([
+                Constraint::Length(space),
                 Constraint::Length(header_height),
                 Constraint::Min(0),
                 Constraint::Length(STATUS_HEIGHT),
             ])
             .split(outer);
+        let chunks = &chunks[1..];
 
         frame.render_widget(header, chunks[0]);
         let mut hint = format!(
@@ -2263,6 +2273,24 @@ impl TuiApp {
         if shows_status {
             self.render_status_panel(frame, chunks[2], &hint);
         }
+    }
+
+    /// The rows that the panel below the subject needs, at `width` columns.
+    fn quiz_body_height(&self, subject: &ApiResource<SubjectData>, width: u16) -> u16 {
+        let needed = if self.anki && self.is_card_revealed {
+            let inner_width = usize::from(width.saturating_sub(2)).max(1);
+            let rows: usize = self
+                .card_lines(subject)
+                .iter()
+                .map(|line| wrapped_rows(line, inner_width))
+                .sum();
+            rows as u16 + 2
+        } else if let Some(feedback) = self.feedback.as_ref().filter(|_| !self.anki) {
+            feedback_height(feedback, width)
+        } else {
+            0
+        };
+        needed.max(QUIZ_PANELS_HEIGHT)
     }
 
     fn render_question(&self, frame: &mut Frame, area: Rect) {
@@ -2308,26 +2336,7 @@ impl TuiApp {
             return;
         }
 
-        let mut meanings = subject.accepted_meanings();
-        meanings.extend(self.progress.meaning_synonyms(subject.id));
-        let mut lines = vec![Line::from(vec![
-            Span::styled("Meaning: ", Style::default().add_modifier(Modifier::Bold)),
-            Span::raw(meanings.join(", ")),
-        ])];
-        if subject.has_reading_question() {
-            lines.push(Line::from(vec![
-                Span::styled("Reading: ", Style::default().add_modifier(Modifier::Bold)),
-                Span::raw(subject.accepted_readings().join(", ")),
-            ]));
-        }
-        // The pixel art cannot be copied, so the characters are written as text as well.
-        if let Some(characters) = subject.characters() {
-            lines.push(Line::default());
-            lines.push(Line::styled(
-                characters,
-                Style::default().add_modifier(Modifier::Bold),
-            ));
-        }
+        let lines = self.card_lines(subject);
         // Like feedback, the answer covers part of the subject if it needs the room.
         let inner_width = usize::from(area.width.saturating_sub(2)).max(1);
         let rows: usize = lines
@@ -2356,6 +2365,31 @@ impl TuiApp {
                     .borders(Borders::ALL),
             );
         frame.render_widget(answer, area);
+    }
+
+    /// The back of the flashcard: the answers, and the characters as text.
+    fn card_lines(&self, subject: &ApiResource<SubjectData>) -> Vec<Line> {
+        let mut meanings = subject.accepted_meanings();
+        meanings.extend(self.progress.meaning_synonyms(subject.id));
+        let mut lines = vec![Line::from(vec![
+            Span::styled("Meaning: ", Style::default().add_modifier(Modifier::Bold)),
+            Span::raw(meanings.join(", ")),
+        ])];
+        if subject.has_reading_question() {
+            lines.push(Line::from(vec![
+                Span::styled("Reading: ", Style::default().add_modifier(Modifier::Bold)),
+                Span::raw(subject.accepted_readings().join(", ")),
+            ]));
+        }
+        // The pixel art cannot be copied, so the characters are written as text as well.
+        if let Some(characters) = subject.characters() {
+            lines.push(Line::default());
+            lines.push(Line::styled(
+                characters,
+                Style::default().add_modifier(Modifier::Bold),
+            ));
+        }
+        lines
     }
 
     fn render_done(&self, frame: &mut Frame, mode: SessionMode) {
@@ -3697,9 +3731,10 @@ mod tests {
     fn question_fits_below_detailed_pixel_art_in_a_standard_terminal() {
         let app = app_showing("輪廻", Screen::ReviewQuiz);
         let drawn = draw(&app, 80, 24);
-        // The 28-pixel font: 14 rows of ink, padding and borders, then the answer box.
+        // The 28-pixel font: 14 rows of ink, padding and borders, then the answer box, with the
+        // room left shared above and below them.
         let answer_row = drawn.lines().position(|line| line.contains("Meaning"));
-        assert_eq!(answer_row, Some(18));
+        assert_eq!(answer_row, Some(19));
         assert!(drawn.contains('█'));
         assert!(drawn.contains("Esc returns to menu."));
     }
@@ -3731,8 +3766,50 @@ mod tests {
             (picture.text.as_str(), picture.lines, picture.rows),
             ("輪廻", 1, 14)
         );
-        assert_eq!(placed[0].area, Rect::new(1, 1, 78, 16));
+        assert_eq!(placed[0].area, Rect::new(1, 2, 78, 16));
         assert_eq!(picture.background, VOCABULARY_COLOR);
+    }
+
+    #[test]
+    fn the_subject_and_the_answer_are_in_the_middle_of_the_screen() {
+        let mut app = app_showing("輪", Screen::ReviewQuiz);
+        app.has_pictures = true;
+        for (width, height) in [(80, 60), (273, 75), (120, 31)] {
+            let mut frame = Frame::new(width, height);
+            app.render(&mut frame);
+            let header_top = frame.take_pictures()[0].area.y - 1;
+            let drawn = ui::Grid::draw(frame).text();
+            let answer_row = drawn
+                .lines()
+                .position(|line| line.contains("Meaning"))
+                .unwrap() as u16;
+            // The rows between the answer box, which is three rows, and the status, the last.
+            let below = (height - 1) - (answer_row + 3);
+            assert!(
+                header_top.abs_diff(below) <= 1,
+                "{width}x{height}: {header_top} above, {below} below"
+            );
+        }
+    }
+
+    #[test]
+    fn long_feedback_takes_the_room_above_the_subject_first() {
+        let mut app = app_showing("輪", Screen::ReviewQuiz);
+        app.has_pictures = true;
+        let header_top = |app: &TuiApp| {
+            let mut frame = Frame::new(80, 60);
+            app.render(&mut frame);
+            frame.take_pictures()[0].area
+        };
+        let asking = header_top(&app);
+        // About 26 rows of feedback: more than the 17 below the subject in the middle, but fewer
+        // than the 31 below it at the top.
+        answer(&mut app, &"wrong ".repeat(280));
+        assert!(app.feedback.is_some());
+        let answered = header_top(&app);
+        // The subject moves up but keeps all of its rows.
+        assert!(answered.y < asking.y, "{answered:?} {asking:?}");
+        assert_eq!(answered.height, asking.height);
     }
 
     #[test]
@@ -3754,25 +3831,29 @@ mod tests {
 
                 // The panel is filled from side to side. Its border keeps the terminal's colors.
                 let color = Color::Indexed(color.index().unwrap());
+                let top = (0..height as usize)
+                    .find(|y| grid.style(2, *y).bg == color)
+                    .unwrap()
+                    - 1;
                 for x in 1..79 {
-                    assert_eq!(grid.style(x, 1).bg, color, "{object} column {x}");
+                    assert_eq!(grid.style(x, top + 1).bg, color, "{object} column {x}");
                 }
-                assert_eq!(grid.style(0, 1).bg, Color::Reset);
-                assert_eq!(grid.style(40, 0).bg, Color::Reset);
+                assert_eq!(grid.style(0, top + 1).bg, Color::Reset);
+                assert_eq!(grid.style(40, top).bg, Color::Reset);
                 // So are the titles and the progress bar in the borders.
                 let bottom = (0..height as usize)
                     .rev()
                     .find(|y| grid.style(2, *y).bg == color)
                     .unwrap()
                     + 1;
-                assert_eq!(grid.style(1, 0).bg, Color::Reset);
+                assert_eq!(grid.style(1, top).bg, Color::Reset);
                 if screen == Screen::LessonStudy {
                     // The only lesson is shown, so the bar is full.
                     assert_eq!(grid.style(1, bottom).fg, Color::Indexed(2));
                 }
                 assert_eq!(grid.style(1, bottom).bg, Color::Reset);
                 let ink = Color::Indexed(SUBJECT_INK.index().unwrap());
-                let mut cells = (2..78).flat_map(|x| (1..3).map(move |y| (x, y)));
+                let mut cells = (2..78).flat_map(|x| (top + 1..top + 3).map(move |y| (x, y)));
                 assert!(cells.any(|(x, y)| grid.style(x, y).fg == ink));
             }
         }
