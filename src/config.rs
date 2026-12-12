@@ -84,6 +84,7 @@ pub enum Action {
     AnkiShow,
     AnkiAgain,
     AnkiGood,
+    Debug,
 }
 
 use Action::*;
@@ -102,7 +103,7 @@ const SCREENS: [&[Action]; 9] = [
 ];
 
 impl Action {
-    pub const ALL: [Action; 21] = [
+    pub const ALL: [Action; 22] = [
         Submit,
         Back,
         Clear,
@@ -124,6 +125,7 @@ impl Action {
         AnkiShow,
         AnkiAgain,
         AnkiGood,
+        Debug,
     ];
 
     /// The setting for its keys.
@@ -150,6 +152,7 @@ impl Action {
             AnkiShow => "anki_show",
             AnkiAgain => "anki_again",
             AnkiGood => "anki_good",
+            Debug => "debug",
         }
     }
 
@@ -177,6 +180,7 @@ impl Action {
             AnkiAgain => "1",
             // Like Anki, where 2 to 4 are Hard, Good and Easy.
             AnkiGood => "Space, Enter, 2, 3, 4",
+            Debug => "F12",
         }
     }
 
@@ -203,6 +207,11 @@ impl Action {
             AnkiShow => "Shows the answer in Anki mode.",
             AnkiAgain => "Grades the card as not known in Anki mode.",
             AnkiGood => "Grades the card as known in Anki mode.",
+            Debug => {
+                "Saves what the terminal and the system say about the screen and the picture on it \
+                 to a file, to find out why something looks wrong. It works on every screen, so \
+                 it should not be a key that is typed."
+            }
         }
     }
 
@@ -246,6 +255,14 @@ impl Keymap {
     /// Keys that would do two things on the same screen.
     fn conflicts(&self) -> Vec<String> {
         let mut problems = Vec::new();
+        // Debug works on every screen.
+        for action in Action::ALL.into_iter().filter(|action| *action != Debug) {
+            for key in self.keys(Debug) {
+                if self.keys(action).contains(key) {
+                    problems.push(format!("{key} is both debug and {}", action.name()));
+                }
+            }
+        }
         for screen in SCREENS {
             for (index, &first) in screen.iter().enumerate() {
                 for &second in &screen[index + 1..] {

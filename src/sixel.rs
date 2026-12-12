@@ -7,6 +7,7 @@
 //! picture is covered with spaces first, and then ncurses paints its rows again. Images are opaque,
 //! so that one drawn over another hides it even where it would be blank.
 
+use std::fmt::Write as _;
 use std::io::Write;
 
 use ab_glyph::{Font, FontVec, GlyphId, point};
@@ -140,7 +141,12 @@ impl Graphics {
         let _ = out.flush();
     }
 
-    fn draw(&self, placed: &Placed, (cell_width, cell_height): (u16, u16)) -> Option<String> {
+    fn draw(&self, placed: &Placed, cell: (u16, u16)) -> Option<String> {
+        let drawn = self.render(placed, cell)?;
+        Some(encode(&drawn.image, drawn.height, &placed.picture))
+    }
+
+    fn render(&self, placed: &Placed, (cell_width, cell_height): (u16, u16)) -> Option<Drawn> {
         let picture = &placed.picture;
         let pixels = |cells: u16, size: u16| usize::from(cells) * usize::from(size);
         let full = (
@@ -151,18 +157,151 @@ impl Graphics {
             pixels(placed.full.width.saturating_sub(MARGIN * 2), cell_width),
             pixels(picture.rows.min(placed.full.height), cell_height),
         );
-        let image = self
+        let outlined = self
             .font
             .as_ref()
-            .and_then(|font| outline(font, &picture.text, picture.lines, full, fit))
-            .or_else(|| pixel::image(&picture.text, picture.lines, full, fit))?;
+            .and_then(|font| outline(font, &picture.text, picture.lines, full, fit));
+        let is_outline = outlined.is_some();
+        let image = outlined.or_else(|| pixel::image(&picture.text, picture.lines, full, fit))?;
         // All of the rows, even if the last band of six pixels is not whole. Rows of the image
         // left out would show the terminal's own background below it. The raster attributes say
         // where the image ends, and the rest of the band is not drawn, so it does not reach the
         // rows below.
         let height = pixels(placed.area.height, cell_height);
-        Some(encode(&image, height, picture))
+        Some(Drawn {
+            image,
+            height,
+            fit,
+            is_outline,
+        })
     }
+
+    /// What was asked and drawn for the picture on the screen, to find out why it looks wrong.
+    pub fn report(&self) -> String {
+        let mut out = String::new();
+        let _ = writeln!(out, "answered cell (w, h): {:?}", self.answered_cell);
+        let _ = writeln!(out, "font loaded: {}", self.font.is_some());
+        let _ = writeln!(out, "screen (cols, rows): {:?}", self.screen);
+        let Some((placed, cell)) = &self.shown else {
+            let _ = writeln!(out, "picture: none on this screen");
+            return out;
+        };
+        let picture = &placed.picture;
+        let _ = writeln!(
+            out,
+            "picture: {:?}, {} line(s), {} row(s) of pixel art",
+            picture.text, picture.lines, picture.rows
+        );
+        let _ = writeln!(out, "  full area (cells): {:?}", placed.full);
+        let _ = writeln!(out, "  shown area (cells): {:?}", placed.area);
+        let _ = writeln!(out, "  cell used (w, h px): {cell:?}");
+        let Some(drawn) = self.render(placed, *cell) else {
+            let _ = writeln!(out, "  could not be drawn");
+            return out;
+        };
+        let image = &drawn.image;
+        let _ = writeln!(
+            out,
+            "  drawn with: {}",
+            if drawn.is_outline {
+                "the font setting"
+            } else {
+                "Kuronuri"
+            }
+        );
+        let _ = writeln!(
+            out,
+            "  image (w, h px): ({}, {})",
+            image.width, image.height
+        );
+        let _ = writeln!(out, "  fit (w, h px): {:?}", drawn.fit);
+        let _ = writeln!(out, "  sent height (px): {}", drawn.height);
+        match ink_bounds(image) {
+            Some(((left, top), (right, bottom))) => {
+                let _ = writeln!(
+                    out,
+                    "  ink (px): x {left}..={right}, y {top}..={bottom}; \
+                     space left {left}, right {}, above {top}, below in image {}, below in sent \
+                     rows {}",
+                    image.width - 1 - right,
+                    image.height - 1 - bottom,
+                    drawn.height.min(image.height) as i64 - 1 - bottom as i64,
+                );
+            }
+            None => {
+                let _ = writeln!(out, "  ink: none");
+            }
+        }
+        let sixel = encode(image, drawn.height, picture);
+        let header_end = sixel.find('#').unwrap_or(sixel.len());
+        let _ = writeln!(out, "  sixel header: {:?}", &sixel[..header_end]);
+        let _ = writeln!(out, "  sixel bytes: {}", sixel.len());
+        out
+    }
+}
+
+/// A picture drawn for the screen, before it is encoded.
+struct Drawn {
+    image: Gray,
+    /// How many rows of the image to send.
+    height: usize,
+    /// The room that the text was fitted in.
+    fit: (usize, usize),
+    /// Whether it is in the font of the setting, rather than Kuronuri.
+    is_outline: bool,
+}
+
+/// The first and last columns and rows with ink, as ((left, top), (right, bottom)).
+fn ink_bounds(image: &Gray) -> Option<((usize, usize), (usize, usize))> {
+    let has_ink = |x: usize, y: usize| image.get(x, y) > 0;
+    let rows: Vec<usize> = (0..image.height)
+        .filter(|&y| (0..image.width).any(|x| has_ink(x, y)))
+        .collect();
+    let columns: Vec<usize> = (0..image.width)
+        .filter(|&x| (0..image.height).any(|y| has_ink(x, y)))
+        .collect();
+    Some((
+        (*columns.first()?, *rows.first()?),
+        (*columns.last()?, *rows.last()?),
+    ))
+}
+
+/// What the terminal and the system say about the terminal, to find out why pictures look wrong.
+/// Asks the terminal again, so it must not be called while ncurses waits for a key.
+pub fn terminal_report() -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "startup reply: {:?}",
+        query::startup_reply().unwrap_or("(not asked: sixel = off)")
+    );
+    // The size of the text area in pixels, of a cell, and in cells, the largest sixel image,
+    // the color registers, and the device attributes, which come last.
+    let questions = "\x1b[14t\x1b[16t\x1b[18t\x1b[?2;1;0S\x1b[?1;1;0S\x1b[c";
+    let _ = writeln!(out, "asked now: {questions:?}");
+    let _ = writeln!(
+        out,
+        "reply now: {:?}",
+        query::ask_raw(questions).unwrap_or_else(|| "(no terminal)".to_string())
+    );
+    match query::window_size() {
+        Some((rows, columns, x_pixels, y_pixels)) => {
+            let _ = writeln!(
+                out,
+                "window size from the system: {columns} cols x {rows} rows, \
+                 {x_pixels} x {y_pixels} px"
+            );
+        }
+        None => {
+            let _ = writeln!(out, "window size from the system: unknown");
+        }
+    }
+    let _ = writeln!(
+        out,
+        "cell from the window (w, h px): {:?}",
+        query::cell_from_window(1)
+    );
+    out
 }
 
 fn load_font(name: &str) -> Result<FontVec, String> {
@@ -340,11 +479,30 @@ mod query {
     /// How many times to ask the window for its size in pixels when it does not say.
     pub const WINDOW_TRIES: u32 = 5;
 
+    /// The reply to the questions at the start, as it came, for debugging.
+    static STARTUP_REPLY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+    pub fn startup_reply() -> Option<&'static str> {
+        STARTUP_REPLY.get().map(String::as_str)
+    }
+
+    /// Asks the size of a cell and the device attributes.
+    pub fn ask() -> Option<Reply> {
+        let reply = ask_raw("\x1b[16t\x1b[c")?;
+        let _ = STARTUP_REPLY.set(reply.clone());
+        Some(parse(&reply))
+    }
+
     #[cfg(unix)]
-    pub use unix::{ask, cell_from_window};
+    pub use unix::{ask_raw, cell_from_window, window_size};
 
     #[cfg(not(unix))]
-    pub fn ask() -> Option<Reply> {
+    pub fn ask_raw(_questions: &str) -> Option<String> {
+        None
+    }
+
+    #[cfg(not(unix))]
+    pub fn window_size() -> Option<(u16, u16, u16, u16)> {
         None
     }
 
@@ -360,13 +518,13 @@ mod query {
         use std::os::fd::AsRawFd;
         use std::time::{Duration, Instant};
 
-        use super::Reply;
-
         /// Terminals answer at once, but over a slow connection it takes longer. An answer that
         /// comes later would be read as keys.
         const TIMEOUT: Duration = Duration::from_secs(1);
 
-        pub fn ask() -> Option<Reply> {
+        /// Writes `questions`, which must end with the one for the device attributes, and
+        /// returns what the terminal answered.
+        pub fn ask_raw(questions: &str) -> Option<String> {
             let tty = OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -387,15 +545,15 @@ mod query {
             raw.c_cc[libc::VTIME] = 1;
             // SAFETY: as above.
             unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) };
-            let reply = exchange(&tty);
+            let reply = exchange(&tty, questions);
             // SAFETY: as above.
             unsafe { libc::tcsetattr(fd, libc::TCSANOW, &saved) };
-            reply.map(|reply| super::parse(&reply))
+            reply
         }
 
         /// Asks, and reads until the device attributes, which every terminal answers last.
-        fn exchange(mut tty: &File) -> Option<String> {
-            tty.write_all(b"\x1b[16t\x1b[c").ok()?;
+        fn exchange(mut tty: &File, questions: &str) -> Option<String> {
+            tty.write_all(questions.as_bytes()).ok()?;
             let deadline = Instant::now() + TIMEOUT;
             let mut reply = Vec::new();
             loop {
@@ -441,6 +599,13 @@ mod query {
         }
 
         fn window_cell() -> Option<(u16, u16)> {
+            let (rows, columns, x_pixels, y_pixels) = window_size()?;
+            let cell = (x_pixels.checked_div(columns)?, y_pixels.checked_div(rows)?);
+            (cell.0 > 0 && cell.1 > 0).then_some(cell)
+        }
+
+        /// Rows, columns, and the width and height in pixels, as the system knows the window.
+        pub fn window_size() -> Option<(u16, u16, u16, u16)> {
             // SAFETY: winsize is plain data that the ioctl fills in.
             let mut size: libc::winsize = unsafe { std::mem::zeroed() };
             loop {
@@ -452,11 +617,7 @@ mod query {
                     return None;
                 }
             }
-            let cell = (
-                size.ws_xpixel.checked_div(size.ws_col)?,
-                size.ws_ypixel.checked_div(size.ws_row)?,
-            );
-            (cell.0 > 0 && cell.1 > 0).then_some(cell)
+            Some((size.ws_row, size.ws_col, size.ws_xpixel, size.ws_ypixel))
         }
     }
 }
@@ -558,6 +719,33 @@ mod tests {
         };
         let sixel = graphics.draw(&placed, (8, 17)).unwrap();
         assert!(sixel.starts_with("\x1bP0;1;0q\"1;1;80;51#"), "{sixel:?}");
+    }
+
+    #[test]
+    fn the_picture_is_described_for_debugging() {
+        let mut graphics = Graphics {
+            answered_cell: Some((10, 20)),
+            font: None,
+            shown: None,
+            pending: None,
+            screen: (80, 24),
+        };
+        assert!(graphics.report().contains("picture: none"));
+        let placed = Placed {
+            area: Rect::new(0, 1, 10, 4),
+            full: Rect::new(0, 1, 10, 4),
+            picture: picture(),
+        };
+        graphics.update_with_cell(Some(placed), (80, 24), (10, 20));
+        let report = graphics.report();
+        assert!(report.contains("cell used (w, h px): (10, 20)"), "{report}");
+        assert!(report.contains("drawn with: Kuronuri"), "{report}");
+        assert!(report.contains("image (w, h px): (100, 80)"), "{report}");
+        assert!(report.contains("ink (px): x "), "{report}");
+        assert!(
+            report.contains("sixel header: \"\\u{1b}P0;1;0q\\\"1;1;100;80\""),
+            "{report}"
+        );
     }
 
     #[test]

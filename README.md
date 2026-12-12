@@ -117,6 +117,7 @@ font = Hiragino Mincho ProN
 - Characters that the font lacks, and radicals without characters, are drawn in Kuronuri.
 - The font is only used for images. Problems with it are shown on the login screen, and Kuronuri is used instead.
 - The app needs the size of the terminal's cells in pixels, which it asks for or reads from the size of the window. The Windows version does not draw images.
+- If an image looks wrong, press `F12` (`debug`) while it is shown and look at `~/.wanikani-tui-debug.txt`, or send it with the problem.
 
 ## Statistics
 
@@ -157,6 +158,7 @@ The defaults:
 - In [Anki mode](#anki-mode), `Space` or `Enter` (`anki_show`) shows the answer, then `1` (`anki_again`) grades it as not known and `Space`, `Enter`, `2`, `3` or `4` (`anki_good`) as known
 - `Ctrl+U` or `Delete` (`clear`): clear the token field on the login screen
 - `Esc` (`back`): return to the menu, or quit from the login, the menu and the end of a session
+- `F12` (`debug`): on any screen, save what the system, the terminal and the app say about the screen and the picture on it to `~/.wanikani-tui-debug.txt`, to find out why something looks wrong. It has the terminal's name and settings but not the token
 
 These cannot be changed:
 

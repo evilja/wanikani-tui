@@ -398,6 +398,8 @@ struct TuiApp {
     font: Option<String>,
     /// Whether subjects are drawn as pictures, which the terminal shows as images.
     has_pictures: bool,
+    /// Save a debug report once the screen is drawn, with what is on it.
+    wants_debug: bool,
 }
 
 impl TuiApp {
@@ -482,6 +484,7 @@ impl TuiApp {
             sixel: config.sixel,
             font: config.font,
             has_pictures: false,
+            wants_debug: false,
         }
     }
 
@@ -504,6 +507,10 @@ impl TuiApp {
             let mut frame = Frame::new(width, height);
             self.render(&mut frame);
             terminal.draw(frame);
+            if std::mem::take(&mut self.wants_debug) {
+                self.save_debug(terminal);
+                continue;
+            }
             if self.force_quit || (self.should_quit && !self.is_sending()) {
                 if let Some(saver) = self.saver {
                     saver.finish();
@@ -522,6 +529,100 @@ impl TuiApp {
                 self.handle_key(key);
             }
         }
+    }
+
+    /// Writes what the system, the terminal and the app say about the screen to a file.
+    fn save_debug(&mut self, terminal: &Terminal) {
+        let report = self.debug_report(terminal);
+        let saved = storage_path("debug.txt").and_then(|path| {
+            fs::write(&path, report)?;
+            Ok(path)
+        });
+        match saved {
+            Ok(path) => {
+                self.error = None;
+                self.status = Some(format!("Saved debug info to {}.", path.display()));
+            }
+            Err(err) => self.error = Some(format!("Could not save debug info: {err}")),
+        }
+    }
+
+    fn debug_report(&self, terminal: &Terminal) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        let _ = writeln!(out, "# wanikani-tui debug report");
+        let _ = writeln!(out, "time: {}", Local::now().to_rfc3339());
+        let _ = writeln!(out, "version: {}", env!("CARGO_PKG_VERSION"));
+        let uname = std::process::Command::new("uname")
+            .arg("-srm")
+            .output()
+            .ok()
+            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string());
+        let _ = writeln!(
+            out,
+            "system: {} {} ({})",
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            uname.as_deref().unwrap_or("uname failed")
+        );
+
+        let _ = writeln!(out, "\n## environment");
+        // Only what names the terminal. Variables that are set but could hold something
+        // personal, such as an address, are only said to be set.
+        for name in [
+            "TERM",
+            "TERM_PROGRAM",
+            "TERM_PROGRAM_VERSION",
+            "LC_TERMINAL",
+            "LC_TERMINAL_VERSION",
+            "COLORTERM",
+            "VTE_VERSION",
+            "KONSOLE_VERSION",
+            "WEZTERM_VERSION",
+            "ESCDELAY",
+            "LANG",
+            "LC_ALL",
+            "LC_CTYPE",
+        ] {
+            if let Ok(value) = std::env::var(name) {
+                let _ = writeln!(out, "{name}={value}");
+            }
+        }
+        for name in [
+            "TMUX",
+            "STY",
+            "SSH_TTY",
+            "WT_SESSION",
+            "WEZTERM_PANE",
+            "ITERM_SESSION_ID",
+        ] {
+            if std::env::var_os(name).is_some() {
+                let _ = writeln!(out, "{name} is set");
+            }
+        }
+
+        let _ = writeln!(out, "\n## app");
+        let _ = writeln!(out, "screen: {:?}", self.screen);
+        let _ = writeln!(out, "sixel setting: {}", self.sixel);
+        let _ = writeln!(out, "font setting: {:?}", self.font);
+        if let Some(name) = &self.font {
+            let _ = writeln!(out, "font found: {:?}", fonts::find(name));
+        }
+        let _ = writeln!(out, "pictures on: {}", self.has_pictures);
+        if let Some(error) = &self.error {
+            let _ = writeln!(out, "error shown: {error}");
+        }
+        let _ = writeln!(out, "{}", terminal.report());
+
+        let _ = writeln!(out, "\n## sixel");
+        match &terminal.graphics {
+            Some(graphics) => out.push_str(&graphics.report()),
+            None => out.push_str("off\n"),
+        }
+
+        let _ = writeln!(out, "\n## terminal");
+        out.push_str(&sixel::terminal_report());
+        out
     }
 
     fn is_animating(&self) -> bool {
@@ -835,6 +936,10 @@ impl TuiApp {
         }
         // Keys that cannot be typed into an answer work at any time.
         if self.press_button(key, false) {
+            return;
+        }
+        if self.keys.is(Action::Debug, &key) {
+            self.wants_debug = true;
             return;
         }
 

@@ -64,6 +64,22 @@ impl Terminal {
         }
     }
 
+    /// What ncurses knows about the terminal, for a debug report.
+    pub fn report(&self) -> String {
+        let (width, height) = self.size();
+        let mut out = format!(
+            "ncurses: {width} cols x {height} rows, {} colors, {} color pairs",
+            self.colors, self.max_pairs
+        );
+        #[cfg(unix)]
+        out.push_str(&format!(
+            ", terminfo {:?} ({})",
+            ncurses::termname(),
+            ncurses::longname()
+        ));
+        out
+    }
+
     pub fn size(&self) -> (u16, u16) {
         let (height, width) = self.window.get_max_yx();
         (width.max(0) as u16, height.max(0) as u16)
